@@ -1,11 +1,15 @@
 import asyncio
+import base64
 import datetime as dt
 import io
 import json
 import os
 import random
+import re
+import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -13,6 +17,7 @@ import edge_tts
 import gspread
 import requests
 from google import genai
+from google.genai import types
 from google.auth.transport.requests import Request
 from google.oauth2 import service_account
 from google.oauth2.credentials import Credentials
@@ -36,11 +41,77 @@ MUSIC_TAG_FILES = {
 }
 
 GEMINI_MODEL = "gemini-3.5-flash-lite"
+CF_MODEL = "@cf/black-forest-labs/flux-1-schnell"
+
+W, H = 1080, 1920
+FPS = 30
+XFADE = 0.5          # seconds of cross-dissolve between scenes
+LINE_PAD = 0.35      # small pause after every spoken line
+FINAL_TAIL = 0.8     # extra time at the very end
+
+IMAGE_STYLE = (
+    "traditional Indian devotional painting, rich saturated colors, golden temple lighting, "
+    "highly detailed, cinematic, vertical composition, main subject centered, "
+    "no text, no letters, no watermark"
+)
 
 
+# --------------------------------------------------------------------------- #
+# Google helpers
+# --------------------------------------------------------------------------- #
 def get_sa_credentials(scopes: list[str]):
     info = json.loads(os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"])
     return service_account.Credentials.from_service_account_info(info, scopes=scopes)
+
+
+# --------------------------------------------------------------------------- #
+# Scene planning (one spoken Telugu line + one image prompt per scene)
+# --------------------------------------------------------------------------- #
+def fallback_scenes(text: str, deity: str) -> list[dict]:
+    parts = [p.strip() for p in re.split(r"(?<=[.!?\u0964])\s+", text) if p.strip()]
+    if not parts:
+        parts = [text.strip()]
+    parts = parts[:8]
+    return [
+        {"te": p, "image": f"{deity}, sacred mythological scene {i + 1}"}
+        for i, p in enumerate(parts)
+    ]
+
+
+def plan_scenes(gemini_client: genai.Client, ep_id, series_title, part_no, deity, hook_te, summary) -> list[dict]:
+    prompt = (
+        "You are writing a 35-45 second Telugu YouTube Short about a Hindu mythology story.\n"
+        f"Episode: {ep_id} | Series: {series_title} (Part {part_no}) | Deity: {deity}\n"
+        f"3-second hook (Telugu): {hook_te}\n"
+        f"Story summary: {summary}\n\n"
+        "Split the narration into 6 to 8 short spoken lines (each 6-14 Telugu words). "
+        "The first line must be the hook. For every line also write an English image prompt that "
+        "shows a DIFFERENT visual scene matching that exact line (describe characters, place, mood, light; "
+        "never include text or captions in the image).\n"
+        'Return ONLY a JSON array like [{"te": "...", "image": "..."}] with no markdown.'
+    )
+    fallback_text = f"{hook_te} {summary}".strip()
+    try:
+        resp = gemini_client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=prompt,
+            config=types.GenerateContentConfig(response_mime_type="application/json"),
+        )
+        raw = (resp.text or "").strip()
+        raw = re.sub(r"^```(?:json)?|```$", "", raw, flags=re.M).strip()
+        data = json.loads(raw)
+        scenes = []
+        for item in data:
+            te = str(item.get("te", "")).strip()
+            img = str(item.get("image", "")).strip()
+            if te:
+                scenes.append({"te": te, "image": img or f"{deity}, sacred mythological scene"})
+        if len(scenes) >= 3:
+            return scenes[:10]
+        raise ValueError("too few scenes returned")
+    except Exception as exc:
+        print(f"WARNING: scene planning failed ({exc}); splitting the sheet text instead.")
+        return fallback_scenes(fallback_text, deity)
 
 
 def pick_episode_from_sheet(sheet_id: str, gemini_client: genai.Client):
@@ -84,7 +155,7 @@ def pick_episode_from_sheet(sheet_id: str, gemini_client: genai.Client):
                     return default
                 return row[c - 1].strip()
 
-            series_title = get_field("Series_Title", "పురాణ రహస్యం")
+            series_title = get_field("Series_Title", "\u0c2a\u0c41\u0c30\u0c3e\u0c23 \u0c30\u0c39\u0c38\u0c4d\u0c2f\u0c02")
             part_no = get_field("Part_No", "1")
             deity = get_field("Deity", "Hindu Mythology")
             hook_te = get_field("Hook_3sec_Telugu")
@@ -92,22 +163,9 @@ def pick_episode_from_sheet(sheet_id: str, gemini_client: genai.Client):
             music_tag = get_field("Music_Tag", "vishnu_epic")
             voice = get_field("Voice_ID", "te-IN-MohanNeural")
 
-            prompt = (
-                "Write a concise 35-45 second Telugu narration for a YouTube Short based on this episode.\n"
-                f"Episode: {ep_id} | Series: {series_title} (Part {part_no}) | Deity: {deity}\n"
-                f"3-second hook: {hook_te}\n"
-                f"Summary: {summary}\n"
-                "Return ONLY the spoken Telugu narration starting with the hook, no markdown or headings."
-            )
-            fallback_text = f"{hook_te} {summary}".strip()
-            try:
-                resp = gemini_client.models.generate_content(model=GEMINI_MODEL, contents=prompt)
-                narration = (resp.text or fallback_text).strip()
-            except Exception as exc:  # fall back to sheet text if Gemini fails
-                print(f"WARNING: Gemini narration failed ({exc}); using sheet text instead.")
-                narration = fallback_text
-            if not narration:
-                raise RuntimeError(f"No narration text available for {ep_id}.")
+            scenes = plan_scenes(gemini_client, ep_id, series_title, part_no, deity, hook_te, summary)
+            if not scenes:
+                raise RuntimeError(f"No narration available for {ep_id}.")
 
             return {
                 "ws": ws,
@@ -119,7 +177,8 @@ def pick_episode_from_sheet(sheet_id: str, gemini_client: genai.Client):
                 "title": f"{series_title} - Part {part_no} ({ep_id})",
                 "deity": deity,
                 "hook_te": hook_te,
-                "narration": narration,
+                "scenes": scenes,
+                "narration": " ".join(s["te"] for s in scenes),
                 "music_tag": music_tag,
                 "voice": voice,
             }
@@ -127,6 +186,9 @@ def pick_episode_from_sheet(sheet_id: str, gemini_client: genai.Client):
     raise RuntimeError("No Pending/Queued rows found in Episodes Schedule.")
 
 
+# --------------------------------------------------------------------------- #
+# Music
+# --------------------------------------------------------------------------- #
 def download_bgm(folder_id: str, music_tag: str, dest_base: Path) -> Path:
     creds = get_sa_credentials(DRIVE_SCOPES)
     drive = build("drive", "v3", credentials=creds)
@@ -159,86 +221,196 @@ def download_bgm(folder_id: str, music_tag: str, dest_base: Path) -> Path:
     return out
 
 
-def fetch_artwork(prompt: str, out_path: Path) -> None:
-    encoded = requests.utils.quote(prompt)
-    url = f"https://image.pollinations.ai/prompt/{encoded}?width=1080&height=1920&nologo=true"
-    try:
-        r = requests.get(url, timeout=45)
-        r.raise_for_status()
-        img = Image.open(io.BytesIO(r.content)).convert("RGB").resize((1080, 1920))
-        img.save(out_path, "JPEG", quality=92)
-        return
-    except Exception as exc:
-        print(f"WARNING: artwork download failed ({exc}); using fallback image.")
-        img = Image.new("RGB", (1080, 1920), (24, 14, 8))
-        draw = ImageDraw.Draw(img)
-        draw.ellipse((140, 420, 940, 1220), outline=(255, 185, 65), width=8)
-        img.save(out_path, "JPEG", quality=90)
+# --------------------------------------------------------------------------- #
+# Images (Cloudflare Workers AI)
+# --------------------------------------------------------------------------- #
+def save_vertical(raw: bytes, out_path: Path) -> None:
+    """Centre-crop to 9:16 and resize to 1080x1920."""
+    img = Image.open(io.BytesIO(raw)).convert("RGB")
+    w, h = img.size
+    target = W / H
+    if w / h > target:
+        new_w = int(h * target)
+        left = (w - new_w) // 2
+        img = img.crop((left, 0, left + new_w, h))
+    else:
+        new_h = int(w / target)
+        top = (h - new_h) // 2
+        img = img.crop((0, top, w, top + new_h))
+    img = img.resize((W, H), Image.LANCZOS)
+    img.save(out_path, "JPEG", quality=94)
 
 
-async def synthesize_voice(text: str, voice: str, out_path: Path) -> None:
-    communicate = edge_tts.Communicate(text=text, voice=voice)
-    await communicate.save(str(out_path))
+def cloudflare_image(prompt: str, out_path: Path) -> bool:
+    account = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+    token = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
+    if not account or not token:
+        print("WARNING: CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_API_TOKEN not set.")
+        return False
+
+    url = f"https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/{CF_MODEL}"
+    headers = {"Authorization": f"Bearer {token}"}
+    for attempt in range(3):
+        try:
+            r = requests.post(url, headers=headers, json={"prompt": prompt[:1800]}, timeout=120)
+            if r.status_code == 429:
+                print("WARNING: Cloudflare rate limit / daily quota reached.")
+                time.sleep(5 * (attempt + 1))
+                continue
+            r.raise_for_status()
+            if "json" in r.headers.get("content-type", ""):
+                data = r.json()
+                payload = data.get("result", data)
+                raw = base64.b64decode(payload["image"])
+            else:
+                raw = r.content
+            save_vertical(raw, out_path)
+            return True
+        except Exception as exc:
+            print(f"WARNING: Cloudflare image attempt {attempt + 1} failed: {exc}")
+            time.sleep(3 * (attempt + 1))
+    return False
 
 
-def build_video(image_path: Path, voice_path: Path, bgm_path: Optional[Path], out_mp4: Path) -> None:
+def placeholder_image(out_path: Path) -> None:
+    img = Image.new("RGB", (W, H), (24, 14, 8))
+    draw = ImageDraw.Draw(img)
+    draw.ellipse((140, 420, 940, 1220), outline=(255, 185, 65), width=8)
+    img.save(out_path, "JPEG", quality=90)
+
+
+def make_scene_images(scenes: list[dict], deity: str, tmp_dir: Path) -> list[Path]:
+    paths: list[Path] = []
+    last_good: Optional[Path] = None
+    for i, scene in enumerate(scenes):
+        out = tmp_dir / f"scene_{i:02d}.jpg"
+        prompt = f"{scene['image']}. {deity}. {IMAGE_STYLE}"
+        print(f"Scene {i + 1}/{len(scenes)}: generating image...")
+        if cloudflare_image(prompt, out):
+            last_good = out
+        elif last_good is not None:
+            shutil.copy(last_good, out)  # reuse the previous picture rather than fail
+        else:
+            placeholder_image(out)
+        paths.append(out)
+    return paths
+
+
+# --------------------------------------------------------------------------- #
+# Voice (one clip per line, so each image matches its line)
+# --------------------------------------------------------------------------- #
+async def synthesize_voices(scenes: list[dict], voice: str, tmp_dir: Path) -> list[Path]:
+    paths = []
+    for i, scene in enumerate(scenes):
+        out = tmp_dir / f"voice_{i:02d}.mp3"
+        await edge_tts.Communicate(text=scene["te"], voice=voice).save(str(out))
+        paths.append(out)
+    return paths
+
+
+def probe_duration(path: Path) -> float:
     probe = subprocess.run(
         [
             "ffprobe", "-v", "error",
             "-show_entries", "format=duration",
             "-of", "default=noprint_wrappers=1:nokey=1",
-            str(voice_path),
+            str(path),
         ],
         capture_output=True, text=True, check=True,
     )
-    duration = max(10.0, float(probe.stdout.strip()) + 1.5)
-    fps = 30
-    frames = int(duration * fps)
+    return float(probe.stdout.strip())
 
-    video_chain = (
-        f"[0:v]scale=1280:2280,zoompan=z='min(zoom+0.0008,1.15)':"
-        f"d={frames}:s=1080x1920:fps={fps},format=yuv420p[v];"
-    )
 
-    # Voice: slight pitch lift, loudness normalise, back to 48 kHz stereo.
+# --------------------------------------------------------------------------- #
+# Video
+# --------------------------------------------------------------------------- #
+def motion_expr(i: int, n: int) -> str:
+    """Alternate slow zoom-in, pan right, zoom-out, pan left for every scene."""
+    kind = i % 4
+    centre_y = "y='ih/2-(ih/zoom/2)'"
+    if kind == 0:   # zoom in
+        return f"z='1+0.14*on/{n}':x='iw/2-(iw/zoom/2)':{centre_y}"
+    if kind == 1:   # pan right
+        return f"z='1.14':x='(iw-iw/zoom)*on/{n}':{centre_y}"
+    if kind == 2:   # zoom out
+        return f"z='1.14-0.14*on/{n}':x='iw/2-(iw/zoom/2)':{centre_y}"
+    return f"z='1.14':x='(iw-iw/zoom)*(1-on/{n})':{centre_y}"  # pan left
+
+
+def build_video(image_paths: list[Path], voice_paths: list[Path], bgm_path: Optional[Path], out_mp4: Path) -> None:
+    n = len(image_paths)
+    line_durs = [probe_duration(v) + LINE_PAD for v in voice_paths]
+    line_durs[-1] += FINAL_TAIL
+    total = sum(line_durs)
+
+    cmd = ["ffmpeg", "-y"]
+    for img in image_paths:
+        cmd += ["-i", str(img)]
+    for v in voice_paths:
+        cmd += ["-i", str(v)]
+    if bgm_path is not None:
+        cmd += ["-stream_loop", "-1", "-i", str(bgm_path)]
+    bgm_idx = 2 * n
+
+    filters: list[str] = []
+
+    # One moving clip per image. Every clip except the last runs XFADE seconds longer,
+    # so the dissolve into the next scene happens at the start of the next spoken line.
+    for i in range(n):
+        clip_len = line_durs[i] + (XFADE if i < n - 1 else 0.0)
+        frames = max(2, round(clip_len * FPS))
+        filters.append(
+            f"[{i}:v]scale={W * 2}:{H * 2}:flags=lanczos,setsar=1,"
+            f"zoompan={motion_expr(i, frames)}:d={frames}:s={W}x{H}:fps={FPS},"
+            f"format=yuv420p,setsar=1,settb=AVTB[v{i}]"
+        )
+
+    if n == 1:
+        filters.append("[v0]null[v]")
+    else:
+        acc = "v0"
+        elapsed = 0.0
+        for i in range(1, n):
+            elapsed += line_durs[i - 1]
+            out_label = "v" if i == n - 1 else f"x{i}"
+            filters.append(
+                f"[{acc}][v{i}]xfade=transition=fade:duration={XFADE}:offset={elapsed:.3f}[{out_label}]"
+            )
+            acc = out_label
+
+    # Voice: pad each line to its slot, join, pitch lift, loudness, stereo 48 kHz.
+    for i in range(n):
+        filters.append(
+            f"[{n + i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=mono,"
+            f"apad=whole_dur={line_durs[i]:.3f}[l{i}]"
+        )
+    joined = "".join(f"[l{i}]" for i in range(n))
     voice_prep = (
-        "[1:a]aresample=48000,asetrate=48000*1.02,atempo=1/1.02,aresample=48000,"
+        f"{joined}concat=n={n}:v=0:a=1,"
+        "asetrate=48000*1.02,atempo=1/1.02,aresample=48000,"
         "loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000,"
         "aformat=sample_fmts=fltp:channel_layouts=stereo"
     )
 
     if bgm_path is not None:
-        # A labelled stream can be used only once, so the voice is split in two:
-        # one copy drives the sidechain (ducking), the other goes into the final mix.
-        audio_chain = (
-            f"{voice_prep},asplit=2[voice1][voice2];"
-            "[2:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=0.28[bgm];"
-            "[bgm][voice1]sidechaincompress=threshold=0.08:ratio=6:attack=20:release=250[ducked];"
+        filters.append(f"{voice_prep},asplit=2[voice1][voice2]")
+        filters.append(
+            f"[{bgm_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=0.28[bgm]"
+        )
+        filters.append("[bgm][voice1]sidechaincompress=threshold=0.08:ratio=6:attack=20:release=250[ducked]")
+        filters.append(
             "[voice2][ducked]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
             "alimiter=limit=0.95[a]"
         )
-        inputs = [
-            "-i", str(image_path),
-            "-i", str(voice_path),
-            "-stream_loop", "-1", "-i", str(bgm_path),
-        ]
     else:
-        audio_chain = f"{voice_prep}[a]"
-        inputs = [
-            "-i", str(image_path),
-            "-i", str(voice_path),
-        ]
+        filters.append(f"{voice_prep}[a]")
 
-    filter_complex = video_chain + audio_chain
-
-    cmd = [
-        "ffmpeg", "-y",
-        *inputs,
-        "-filter_complex", filter_complex,
+    cmd += [
+        "-filter_complex", ";".join(filters),
         "-map", "[v]",
         "-map", "[a]",
-        "-t", f"{duration:.2f}",
-        "-c:v", "libx264", "-preset", "medium", "-crf", "23",
+        "-t", f"{total:.2f}",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "192k",
         "-movflags", "+faststart",
         str(out_mp4),
@@ -246,6 +418,9 @@ def build_video(image_path: Path, voice_path: Path, bgm_path: Optional[Path], ou
     subprocess.run(cmd, check=True)
 
 
+# --------------------------------------------------------------------------- #
+# YouTube
+# --------------------------------------------------------------------------- #
 def upload_to_youtube(video_path: Path, title: str, description: str) -> str:
     creds = Credentials(
         token=None,
@@ -266,7 +441,7 @@ def upload_to_youtube(video_path: Path, title: str, description: str) -> str:
             "categoryId": "22",
         },
         "status": {
-            "privacyStatus": "private",
+            "privacyStatus": "public",
             "selfDeclaredMadeForKids": False,
         },
     }
@@ -275,34 +450,33 @@ def upload_to_youtube(video_path: Path, title: str, description: str) -> str:
     return response["id"]
 
 
+# --------------------------------------------------------------------------- #
+# Main
+# --------------------------------------------------------------------------- #
 def main() -> None:
     gemini_client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
     sheet_id = os.environ["GOOGLE_SHEET_ID"]
     folder_id = os.environ["BHAKTI_MUSIC_FOLDER_ID"]
 
     ep = pick_episode_from_sheet(sheet_id, gemini_client)
+    scenes = ep["scenes"]
+    print(f"{ep['episode_id']}: {len(scenes)} scenes")
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
-        voice_path = tmp_dir / "voice.mp3"
-        img_path = tmp_dir / "art.jpg"
-        bgm_base = tmp_dir / "bgm"
         out_mp4 = tmp_dir / "short.mp4"
 
-        asyncio.run(synthesize_voice(ep["narration"], ep["voice"], voice_path))
+        voice_paths = asyncio.run(synthesize_voices(scenes, ep["voice"], tmp_dir))
+        image_paths = make_scene_images(scenes, ep["deity"], tmp_dir)
 
         bgm_path: Optional[Path]
         try:
-            bgm_path = download_bgm(folder_id, ep["music_tag"], bgm_base)
+            bgm_path = download_bgm(folder_id, ep["music_tag"], tmp_dir / "bgm")
         except Exception as exc:  # never let missing music stop the upload
             print(f"WARNING: background music unavailable ({exc}); continuing with voice only.")
             bgm_path = None
 
-        fetch_artwork(
-            f"sacred Indian Hindu mythology oil painting, dramatic temple lighting, {ep['deity']}, {ep['title']}",
-            img_path,
-        )
-        build_video(img_path, voice_path, bgm_path, out_mp4)
+        build_video(image_paths, voice_paths, bgm_path, out_mp4)
 
         yt_title = f"{ep['hook_te'] or ep['title']} #Shorts"
         yt_desc = f"{ep['narration']}\n\n#TeluguBhakti #Puranas #Shorts"
