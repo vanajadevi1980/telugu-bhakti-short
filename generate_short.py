@@ -354,12 +354,40 @@ def placeholder_image(out_path: Path) -> None:
     img.save(out_path, "JPEG", quality=90)
 
 
+DEITY_PROMPTS = {
+    "lord narasimha": "fierce lion-headed human avatar emerging from shattered stone pillar at twilight, glowing amber mane, intense eyes, dramatic embers",
+    "lord vishnu": "celestial blue-skinned preserver, four arms with conch shankha, sudarshana chakra, mace, lotus, golden crown, yellow silk",
+    "lord vishnu & shiva": "harihara dual cosmic deity, right half ascetic shiva with crescent moon and trishula, left half vishnu with golden crown and conch, ksheera sagar",
+    "lord shiva": "ascetic adiyogi rudra, ash-smeared skin, matted hair, crescent moon, third eye, damaru, trishula, himalayan twilight",
+    "lord krishna": "youthful dark-blue cowherd in tribhanga pose, peacock feather crown, playing bamboo bansuri flute, golden hour glow",
+    "lord venkateswara": "tirumala standing deity in samabhanga pose, dark granite radiance, ornate namam tilaka, layered garlands, camphor lamp light",
+    "lord brahma": "four-headed creator, four arms with vedas, kamandalu, rosary, lotus, saffron robes, hamsa swan aura",
+    "goddess lakshmi": "radiant golden goddess on blooming lotus, abhaya and varada mudras, gentle gold coins, temple sanctum light",
+    "goddess saraswati": "serene white-robed goddess of wisdom with saraswati veena, sacred manuscript, mala, luminous pearl glow",
+    "goddess parvati": "graceful divine mother, lotus motif, emerald and gold silk, warm oil-lamp sanctum lighting",
+    "goddess durga": "multi-armed warrior goddess riding roaring lion, trishula, chakra, sword, crimson-gold aura",
+    "goddess kali": "fierce cosmic time deity in deep indigo-obsidian tones, hibiscus garland, dramatic twilight rim light",
+    "lord ganesha": "elephant-headed deity, broken tusk, modak, abhaya mudra, vermilion tilaka, carved stone mandapam",
+    "lord hanuman": "mighty vanara devotee with golden gada mace, sindoor mark, glowing saffron aura, mountain peaks",
+    "lord rama": "noble prince archer with bow and arrows, serene dharma aura, warm dawn lighting",
+    "lord murugan": "commander deity with vel spear and peacock, gold and crimson temple glow",
+    "lord surya": "radiant solar deity with golden halo and seven-horse chariot across dawn sky",
+    "lord kubera": "guardian of wealth with treasure pot, rich amber lighting",
+}
+
+
+def build_image_prompt(scene_image: str, deity: str) -> str:
+    key = (deity or "").strip().lower()
+    base = DEITY_PROMPTS.get(key, f"sacred Hindu deity {deity}, ornate temple iconography")
+    return f"{scene_image}. {base}. {IMAGE_STYLE}"
+
+
 def make_scene_images(scenes: list[dict], deity: str, tmp_dir: Path) -> list[Path]:
     paths: list[Path] = []
     last_good: Optional[Path] = None
     for i, scene in enumerate(scenes):
         out = tmp_dir / f"scene_{i:02d}.jpg"
-        prompt = f"{scene['image']}. {deity}. {IMAGE_STYLE}"
+        prompt = build_image_prompt(scene["image"], deity)
         print(f"Scene {i + 1}/{len(scenes)}: generating image...")
         if cloudflare_image(prompt, out):
             last_good = out
