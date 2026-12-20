@@ -120,7 +120,7 @@ def download_bgm(folder_id: str, music_tag: str, dest_base: Path) -> Path:
     creds = get_sa_credentials(DRIVE_SCOPES)
     drive = build("drive", "v3", credentials=creds)
     query = f"'{folder_id}' in parents and trashed = false"
-    res = drive.files().list(q=query, fields="files(id, name, mimeType)", pageSize=50).execute()
+    res = drive.files().list(q=query, fields="files(id, name, mimeType)", pageSize=50, supportsAllDrives=True, includeItemsFromAllDrives=True).execute()
     files = [
         f for f in res.get("files", [])
         if (f.get("mimeType") or "").startswith("audio/") or (f.get("name") or "").lower().endswith((".mp3", ".wav", ".m4a", ".ogg"))
