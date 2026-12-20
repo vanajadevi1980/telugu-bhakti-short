@@ -40,6 +40,33 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r requirements.txt
 
+      - name: Debug Drive access
+        env:
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          BHAKTI_MUSIC_FOLDER_ID: ${{ secrets.BHAKTI_MUSIC_FOLDER_ID }}
+        run: |
+          python - <<'EOF'
+          import os, json
+          from google.oauth2 import service_account
+          from googleapiclient.discovery import build
+          info = json.loads(os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"])
+          fid = os.environ["BHAKTI_MUSIC_FOLDER_ID"]
+          print("Service account:", info["client_email"])
+          print("ID length:", len(fid), "| has spaces:", fid != fid.strip(), "| looks like URL:", "http" in fid)
+          creds = service_account.Credentials.from_service_account_info(
+              info, scopes=["https://www.googleapis.com/auth/drive.readonly"])
+          drive = build("drive", "v3", credentials=creds)
+          fid = fid.strip()
+          try:
+              print("Folder:", drive.files().get(fileId=fid, fields="id,name,mimeType", supportsAllDrives=True).execute())
+          except Exception as e:
+              print("CANNOT OPEN FOLDER:", e)
+          res = drive.files().list(q=f"'{fid}' in parents and trashed=false",
+              fields="files(id,name,mimeType)", supportsAllDrives=True,
+              includeItemsFromAllDrives=True).execute()
+          print("FILES:", res.get("files"))
+          EOF
+          
       - name: Run Shorts generator and uploader
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
