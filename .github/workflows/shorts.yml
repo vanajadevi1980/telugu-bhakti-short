@@ -27,7 +27,15 @@ jobs:
       - name: Install FFmpeg and fonts
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg fonts-noto-core fonts-noto-telugu
+          sudo apt-get install -y ffmpeg fonts-noto-core curl
+          if apt-cache show fonts-noto-telugu >/dev/null 2>&1; then
+            sudo apt-get install -y fonts-noto-telugu
+          else
+            mkdir -p ~/.local/share/fonts
+            curl -fsSL "https://raw.githubusercontent.com/google/fonts/main/ofl/notosanstelugu/NotoSansTelugu%5Bwdth%2Cwght%5D.ttf" \
+              -o ~/.local/share/fonts/NotoSansTelugu.ttf || true
+            fc-cache -f ~/.local/share/fonts || true
+          fi
 
       - name: Install Python dependencies
         run: pip install -r requirements.txt
