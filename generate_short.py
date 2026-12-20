@@ -55,6 +55,71 @@ IMAGE_STYLE = (
     "no text, no letters, no watermark"
 )
 
+TELUGU_NUMS = {
+    1: "ఒకటి", 2: "రెండు", 3: "మూడు", 4: "నాలుగు", 5: "ఐదు", 6: "ఆరు",
+    7: "ఏడు", 8: "ఎనిమిది", 9: "తొమ్మిది", 10: "పది", 11: "పదకొండు", 12: "పన్నెండు",
+}
+
+
+def parse_int(text, default=None):
+    m = re.search(r"\d+", str(text or ""))
+    return int(m.group()) if m else default
+
+
+def part_word(n: int) -> str:
+    return TELUGU_NUMS.get(n, str(n))
+
+
+def outro_scene(deity: str, part_no: int) -> dict:
+    """Spoken at the end of every episode except the last one of a series."""
+    return {
+        "te": f"ఇది భాగం {part_word(part_no)}. తర్వాతి భాగం కోసం ఇప్పుడే సబ్స్క్రైబ్ చేయండి!",
+        "image": f"serene glowing portrait of {deity} with a divine aura, hands raised in blessing, peaceful temple background",
+    }
+
+
+def find_total_parts(wb, values, col, series_id: str, series_title: str) -> Optional[int]:
+    """Total planned parts of this series: Story Series Master first, else the highest Part_No in the schedule."""
+    try:
+        for tab in wb.worksheets():
+            if "story series master" not in tab.title.lower():
+                continue
+            rows = tab.get_all_values()
+            for r_i, hdr in enumerate(rows):
+                hdr = [h.strip() for h in hdr]
+                if "Series_ID" in hdr and "Total_Parts_Planned" in hdr:
+                    id_i = hdr.index("Series_ID")
+                    tot_i = hdr.index("Total_Parts_Planned")
+                    title_i = hdr.index("Series_Title") if "Series_Title" in hdr else None
+                    for row in rows[r_i + 1:]:
+                        if len(row) <= max(id_i, tot_i):
+                            continue
+                        same = (series_id and row[id_i].strip() == series_id) or (
+                            not series_id and title_i is not None and len(row) > title_i
+                            and row[title_i].strip().lower() == series_title.strip().lower()
+                        )
+                        if same:
+                            total = parse_int(row[tot_i])
+                            if total:
+                                return total
+    except Exception as exc:
+        print(f"WARNING: could not read Story Series Master ({exc}).")
+
+    # Fallback: highest Part_No among schedule rows of the same series.
+    part_c = col.get("Part_No")
+    key_c = col.get("Series_ID") if series_id else col.get("Series_Title")
+    key_val = series_id or series_title
+    if part_c and key_c:
+        nums = [
+            parse_int(r[part_c - 1])
+            for r in values
+            if len(r) >= max(part_c, key_c) and r[key_c - 1].strip() == key_val
+        ]
+        nums = [n for n in nums if n]
+        if nums:
+            return max(nums)
+    return None
+
 
 # --------------------------------------------------------------------------- #
 # Google helpers
@@ -167,6 +232,14 @@ def pick_episode_from_sheet(sheet_id: str, gemini_client: genai.Client):
             if not scenes:
                 raise RuntimeError(f"No narration available for {ep_id}.")
 
+            part_num = parse_int(part_no, 1)
+            series_id = get_field("Series_ID")
+            total_parts = find_total_parts(wb, values, col, series_id, series_title)
+            is_last = bool(total_parts) and part_num >= total_parts
+            print(f"Part {part_num} of {total_parts or '?'} -> {'last part, no outro' if is_last else 'adding next-part outro'}")
+            if not is_last:
+                scenes.append(outro_scene(deity, part_num))
+
             return {
                 "ws": ws,
                 "row_idx": row_idx,
@@ -178,6 +251,8 @@ def pick_episode_from_sheet(sheet_id: str, gemini_client: genai.Client):
                 "deity": deity,
                 "hook_te": hook_te,
                 "scenes": scenes,
+                "part_num": part_num,
+                "is_last": is_last,
                 "narration": " ".join(s["te"] for s in scenes),
                 "music_tag": music_tag,
                 "voice": voice,
@@ -478,8 +553,15 @@ def main() -> None:
 
         build_video(image_paths, voice_paths, bgm_path, out_mp4)
 
-        yt_title = f"{ep['hook_te'] or ep['title']} #Shorts"
-        yt_desc = f"{ep['narration']}\n\n#TeluguBhakti #Puranas #Shorts"
+        base_title = ep["hook_te"] or ep["title"]
+        if ep["is_last"]:
+            yt_title = f"{base_title[:90]} #Shorts"
+            part_line = ""
+        else:
+            suffix = f" | భాగం {ep['part_num']} #Shorts"
+            yt_title = f"{base_title[:100 - len(suffix)]}{suffix}"
+            part_line = f"భాగం {ep['part_num']} - తర్వాతి భాగం కోసం సబ్స్క్రైబ్ చేయండి!\n\n"
+        yt_desc = f"{part_line}{ep['narration']}\n\n#TeluguBhakti #Puranas #Shorts"
         video_id = upload_to_youtube(out_mp4, yt_title, yt_desc)
 
     yt_url = f"https://youtube.com/shorts/{video_id}"
