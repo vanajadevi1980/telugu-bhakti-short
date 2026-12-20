@@ -1,0 +1,44 @@
+name: Telugu Bhakti Shorts Pipeline
+
+on:
+  schedule:
+    - cron: "30 0 * * *"   # 06:00 AM IST
+    - cron: "0 7 * * *"    # 12:30 PM IST
+    - cron: "30 13 * * *"  # 07:00 PM IST
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  publish-short:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install FFmpeg and fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-noto-core fonts-noto-telugu
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run Shorts generator and uploader
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          BHAKTI_MUSIC_FOLDER_ID: ${{ secrets.BHAKTI_MUSIC_FOLDER_ID }}
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+        run: python generate_short.py
