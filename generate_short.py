@@ -95,7 +95,7 @@ def pick_episode_from_sheet(sheet_id: str, gemini_client: genai.Client):
                 f"Summary: {summary}\n"
                 "Return ONLY the spoken Telugu narration starting with the hook, no markdown or headings."
             )
-            resp = gemini_client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
+            resp = gemini_client.models.generate_content(model="gemini-3.5-flash-lite", contents=prompt)
             narration = (resp.text or f"{hook_te} {summary}").strip()
 
             return {
