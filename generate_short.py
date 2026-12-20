@@ -7,6 +7,7 @@ import random
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import Optional
 
 import edge_tts
 import gspread
@@ -33,6 +34,8 @@ MUSIC_TAG_FILES = {
     "krishna_flute": "krishna_bansuri_calm.mp3",
     "venkateswara_veena": "venkateswara_veena_calm.mp3",
 }
+
+GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 
 def get_sa_credentials(scopes: list[str]):
@@ -74,6 +77,7 @@ def pick_episode_from_sheet(sheet_id: str, gemini_client: genai.Client):
         ep_id = row[col["Episode_ID"] - 1].strip() if col.get("Episode_ID") else ""
         status = row[status_col - 1].strip().lower() if len(row) >= status_col else ""
         if ep_id and status in ("", "pending", "queued"):
+
             def get_field(key: str, default: str = "") -> str:
                 c = col.get(key)
                 if not c or len(row) < c:
@@ -95,8 +99,15 @@ def pick_episode_from_sheet(sheet_id: str, gemini_client: genai.Client):
                 f"Summary: {summary}\n"
                 "Return ONLY the spoken Telugu narration starting with the hook, no markdown or headings."
             )
-            resp = gemini_client.models.generate_content(model="gemini-3.5-flash-lite", contents=prompt)
-            narration = (resp.text or f"{hook_te} {summary}").strip()
+            fallback_text = f"{hook_te} {summary}".strip()
+            try:
+                resp = gemini_client.models.generate_content(model=GEMINI_MODEL, contents=prompt)
+                narration = (resp.text or fallback_text).strip()
+            except Exception as exc:  # fall back to sheet text if Gemini fails
+                print(f"WARNING: Gemini narration failed ({exc}); using sheet text instead.")
+                narration = fallback_text
+            if not narration:
+                raise RuntimeError(f"No narration text available for {ep_id}.")
 
             return {
                 "ws": ws,
@@ -120,10 +131,18 @@ def download_bgm(folder_id: str, music_tag: str, dest_base: Path) -> Path:
     creds = get_sa_credentials(DRIVE_SCOPES)
     drive = build("drive", "v3", credentials=creds)
     query = f"'{folder_id}' in parents and trashed = false"
-    res = drive.files().list(q=query, fields="files(id, name, mimeType)", pageSize=50, supportsAllDrives=True, includeItemsFromAllDrives=True).execute()
+    res = drive.files().list(
+        q=query,
+        fields="files(id, name, mimeType)",
+        pageSize=50,
+        supportsAllDrives=True,
+        includeItemsFromAllDrives=True,
+    ).execute()
     files = [
-        f for f in res.get("files", [])
-        if (f.get("mimeType") or "").startswith("audio/") or (f.get("name") or "").lower().endswith((".mp3", ".wav", ".m4a", ".ogg"))
+        f
+        for f in res.get("files", [])
+        if (f.get("mimeType") or "").startswith("audio/")
+        or (f.get("name") or "").lower().endswith((".mp3", ".wav", ".m4a", ".ogg"))
     ]
     if not files:
         raise RuntimeError("No audio files found in Bhakti_Music Drive folder.")
@@ -133,7 +152,7 @@ def download_bgm(folder_id: str, music_tag: str, dest_base: Path) -> Path:
     if chosen is None:
         chosen = random.choice(files)
 
-    data = drive.files().get_media(fileId=chosen["id"]).execute()
+    data = drive.files().get_media(fileId=chosen["id"], supportsAllDrives=True).execute()
     ext = Path(chosen["name"]).suffix or ".mp3"
     out = dest_base.with_suffix(ext)
     out.write_bytes(data)
@@ -149,7 +168,8 @@ def fetch_artwork(prompt: str, out_path: Path) -> None:
         img = Image.open(io.BytesIO(r.content)).convert("RGB").resize((1080, 1920))
         img.save(out_path, "JPEG", quality=92)
         return
-    except Exception:
+    except Exception as exc:
+        print(f"WARNING: artwork download failed ({exc}); using fallback image.")
         img = Image.new("RGB", (1080, 1920), (24, 14, 8))
         draw = ImageDraw.Draw(img)
         draw.ellipse((140, 420, 940, 1220), outline=(255, 185, 65), width=8)
@@ -161,7 +181,7 @@ async def synthesize_voice(text: str, voice: str, out_path: Path) -> None:
     await communicate.save(str(out_path))
 
 
-def build_video(image_path: Path, voice_path: Path, bgm_path: Path, out_mp4: Path) -> None:
+def build_video(image_path: Path, voice_path: Path, bgm_path: Optional[Path], out_mp4: Path) -> None:
     probe = subprocess.run(
         [
             "ffprobe", "-v", "error",
@@ -175,21 +195,45 @@ def build_video(image_path: Path, voice_path: Path, bgm_path: Path, out_mp4: Pat
     fps = 30
     frames = int(duration * fps)
 
-    filter_complex = (
+    video_chain = (
         f"[0:v]scale=1280:2280,zoompan=z='min(zoom+0.0008,1.15)':"
         f"d={frames}:s=1080x1920:fps={fps},format=yuv420p[v];"
-        f"[1:a]aresample=48000,asetrate=48000*1.02,atempo=1/1.02,"
-        f"loudnorm=I=-16:TP=-1.5:LRA=11[voice];"
-        f"[2:a]aloop=loop=-1:size=2e+09,aresample=48000,volume=0.28[bgm];"
-        f"[bgm][voice]sidechaincompress=threshold=0.08:ratio=6:attack=20:release=250[ducked];"
-        f"[voice][ducked]amix=inputs=2:duration=first:dropout_transition=2,aformat=sample_fmts=fltp:channel_layouts=stereo[a]"
     )
+
+    # Voice: slight pitch lift, loudness normalise, back to 48 kHz stereo.
+    voice_prep = (
+        "[1:a]aresample=48000,asetrate=48000*1.02,atempo=1/1.02,aresample=48000,"
+        "loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000,"
+        "aformat=sample_fmts=fltp:channel_layouts=stereo"
+    )
+
+    if bgm_path is not None:
+        # A labelled stream can be used only once, so the voice is split in two:
+        # one copy drives the sidechain (ducking), the other goes into the final mix.
+        audio_chain = (
+            f"{voice_prep},asplit=2[voice1][voice2];"
+            "[2:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=0.28[bgm];"
+            "[bgm][voice1]sidechaincompress=threshold=0.08:ratio=6:attack=20:release=250[ducked];"
+            "[voice2][ducked]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
+            "alimiter=limit=0.95[a]"
+        )
+        inputs = [
+            "-i", str(image_path),
+            "-i", str(voice_path),
+            "-stream_loop", "-1", "-i", str(bgm_path),
+        ]
+    else:
+        audio_chain = f"{voice_prep}[a]"
+        inputs = [
+            "-i", str(image_path),
+            "-i", str(voice_path),
+        ]
+
+    filter_complex = video_chain + audio_chain
 
     cmd = [
         "ffmpeg", "-y",
-        "-i", str(image_path),
-        "-i", str(voice_path),
-        "-stream_loop", "-1", "-i", str(bgm_path),
+        *inputs,
         "-filter_complex", filter_complex,
         "-map", "[v]",
         "-map", "[a]",
@@ -246,7 +290,14 @@ def main() -> None:
         out_mp4 = tmp_dir / "short.mp4"
 
         asyncio.run(synthesize_voice(ep["narration"], ep["voice"], voice_path))
-        bgm_path = download_bgm(folder_id, ep["music_tag"], bgm_base)
+
+        bgm_path: Optional[Path]
+        try:
+            bgm_path = download_bgm(folder_id, ep["music_tag"], bgm_base)
+        except Exception as exc:  # never let missing music stop the upload
+            print(f"WARNING: background music unavailable ({exc}); continuing with voice only.")
+            bgm_path = None
+
         fetch_artwork(
             f"sacred Indian Hindu mythology oil painting, dramatic temple lighting, {ep['deity']}, {ep['title']}",
             img_path,
