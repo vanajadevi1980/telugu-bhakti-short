@@ -23,7 +23,7 @@ from google.oauth2 import service_account
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
 
 try:
     import deities  # detailed iconography of the main gods (deities.py)
@@ -47,6 +47,7 @@ MUSIC_TAG_FILES = {
 
 GEMINI_MODEL = "gemini-3.5-flash-lite"
 CF_MODEL = "@cf/black-forest-labs/flux-1-schnell"
+CF_STEPS = 8        # 4 is the default, 8 is the maximum: more detail, about 2x the free-quota cost
 
 W, H = 1080, 1920
 FPS = 30
@@ -55,9 +56,9 @@ LINE_PAD = 0.35      # small pause after every spoken line
 FINAL_TAIL = 0.8     # extra time at the very end
 
 IMAGE_STYLE = (
-    "traditional Indian devotional painting, rich saturated colors, golden temple lighting, "
-    "highly detailed, cinematic, vertical composition, main subject centered, "
-    "no text, no letters, no watermark"
+    "ultra detailed traditional Indian devotional painting, intricate gold jewellery and ornaments, ornate temple architecture, "
+    "rich saturated colors, glowing golden volumetric light, expressive faces and eyes, sharp focus, cinematic depth, masterpiece, "
+    "main subject large and centered, no text, no letters, no watermark"
 )
 
 TELUGU_NUMS = {
@@ -162,9 +163,17 @@ def plan_scenes(gemini_client: genai.Client, ep_id, series_title, part_no, deity
         f"Story summary: {summary}\n"
         f"{icon_block}\n"
         "Split the narration into 6 to 8 short spoken lines (each 6-14 Telugu words). "
-        "The first line must be the hook. For every line also write an English image prompt that "
-        "shows a DIFFERENT visual scene matching that exact line (describe characters, place, mood, light; "
-        "never include text or captions in the image).\n"
+        "The first line must be the hook. For every line also write an English image prompt of 55-80 words that "
+        "shows a DIFFERENT scene matching that exact line. Every prompt must state: who is in the scene and their exact "
+        "appearance (age, face, skin tone, hair, clothing colours, jewellery), their pose and facial expression, the setting "
+        "and background details, the lighting and dominant colours, and the camera framing (close-up, medium or wide shot, "
+        "subject centred). Give every non-divine character ONE fixed appearance (age, clothes colours, hair) and repeat it "
+        "identically in every prompt where that character appears. Avoid blood, gore and violent close-ups; show conflict "
+        "through dramatic poses, light and emotion. Never include text or captions in the image.\n"
+        "Also: characters must be LARGE in the frame with faces clearly visible (never tiny figures far away); "
+        "the FIRST image must be a dramatic close-up that grabs attention; vary the shot type and setting from image to image "
+        "(close-up, medium, wide, low angle, aerial) and never repeat the same composition twice in a row; "
+        "describe places concretely (for example Mount Mandara is a huge rocky forested mountain, not a temple).\n"
         'Return ONLY a JSON array like [{"te": "...", "image": "..."}] with no markdown.'
     )
     fallback_text = f"{hook_te} {summary}".strip()
@@ -311,21 +320,37 @@ def download_bgm(folder_id: str, music_tag: str, dest_base: Path) -> Path:
 # --------------------------------------------------------------------------- #
 # Images (Cloudflare Workers AI)
 # --------------------------------------------------------------------------- #
+def _cover(img: Image.Image, w: int, h: int) -> Image.Image:
+    scale = max(w / img.width, h / img.height)
+    img = img.resize((max(w, round(img.width * scale)), max(h, round(img.height * scale))), Image.LANCZOS)
+    left = (img.width - w) // 2
+    top = (img.height - h) // 2
+    return img.crop((left, top, left + w, top + h))
+
+
 def save_vertical(raw: bytes, out_path: Path) -> None:
-    """Centre-crop to 9:16 and resize to 1080x1920."""
+    """Make a 1080x1920 frame without throwing most of the picture away.
+
+    FLUX returns roughly square pictures. Cropping those to 9:16 removes about 45% of the scene (people get cut in half),
+    so the picture is trimmed only to 4:5 and shown at full width; the rest of the frame is a darkened, blurred
+    extension of the same picture."""
     img = Image.open(io.BytesIO(raw)).convert("RGB")
-    w, h = img.size
-    target = W / H
-    if w / h > target:
-        new_w = int(h * target)
-        left = (w - new_w) // 2
-        img = img.crop((left, 0, left + new_w, h))
+    if img.width / img.height <= (W / H) * 1.15:      # already (nearly) vertical
+        final = _cover(img, W, H)
     else:
-        new_h = int(w / target)
-        top = (h - new_h) // 2
-        img = img.crop((0, top, w, top + new_h))
-    img = img.resize((W, H), Image.LANCZOS)
-    img.save(out_path, "JPEG", quality=94)
+        fg_h = round(W * 5 / 4)                        # 1350 px tall
+        fg = _cover(img, W, fg_h)
+        final = ImageEnhance.Brightness(_cover(img, W, H).filter(ImageFilter.GaussianBlur(40))).enhance(0.5)
+        mask = Image.new("L", (W, fg_h), 255)
+        draw = ImageDraw.Draw(mask)
+        fade = 80
+        for y in range(fade):                          # soft top and bottom edges
+            a = int(255 * y / fade)
+            draw.line((0, y, W, y), fill=a)
+            draw.line((0, fg_h - 1 - y, W, fg_h - 1 - y), fill=a)
+        final.paste(fg, (0, (H - fg_h) // 2), mask)
+    final = final.filter(ImageFilter.UnsharpMask(radius=2, percent=70, threshold=3))
+    final.save(out_path, "JPEG", quality=95)
 
 
 def cloudflare_image(prompt: str, out_path: Path) -> bool:
@@ -339,7 +364,7 @@ def cloudflare_image(prompt: str, out_path: Path) -> bool:
     headers = {"Authorization": f"Bearer {token}"}
     for attempt in range(3):
         try:
-            r = requests.post(url, headers=headers, json={"prompt": prompt[:2000]}, timeout=120)
+            r = requests.post(url, headers=headers, json={"prompt": prompt[:2040], "steps": CF_STEPS}, timeout=120)
             if r.status_code == 429:
                 print("WARNING: Cloudflare rate limit / daily quota reached.")
                 time.sleep(5 * (attempt + 1))
@@ -369,20 +394,27 @@ def placeholder_image(out_path: Path) -> None:
 def make_scene_images(scenes: list[dict], deity: str, tmp_dir: Path) -> list[Path]:
     paths: list[Path] = []
     last_good: Optional[Path] = None
+    made = 0
     for i, scene in enumerate(scenes):
         out = tmp_dir / f"scene_{i:02d}.jpg"
-        scene_text = scene["image"][:550]
+        scene_text = scene["image"][:550].rstrip(" ,.")
+        extras = ""
         if deities:
-            scene_text = deities.enrich(scene_text, limit=2)
-        prompt = f"{scene_text}. {IMAGE_STYLE}"
+            extras = deities.extras_for(scene_text, limit=4, budget=2000 - len(scene_text) - len(IMAGE_STYLE) - 20)
+        prompt = f"{scene_text}. {extras} {IMAGE_STYLE}".replace("  ", " ")
         print(f"Scene {i + 1}/{len(scenes)}: generating image...")
         if cloudflare_image(prompt, out):
             last_good = out
+            made += 1
         elif last_good is not None:
             shutil.copy(last_good, out)  # reuse the previous picture rather than fail
         else:
             placeholder_image(out)
         paths.append(out)
+    if made < (len(scenes) + 1) // 2:
+        raise RuntimeError(
+            f"Only {made} of {len(scenes)} pictures were generated; stopping before upload so a poor video is not posted."
+        )
     return paths
 
 
@@ -543,6 +575,30 @@ def upload_to_youtube(video_path: Path, title: str, description: str) -> str:
 # --------------------------------------------------------------------------- #
 # Main
 # --------------------------------------------------------------------------- #
+def sheet_write(ws, row: int, col: int, value: str) -> None:
+    for attempt in range(4):
+        try:
+            ws.update_cell(row, col, value)
+            return
+        except Exception as exc:
+            print(f"WARNING: sheet write failed (attempt {attempt + 1}): {exc}")
+            time.sleep(3 * (attempt + 1))
+    print(f"ERROR: could not write {value!r} to row {row}. Set it by hand, or this episode will post again.")
+
+
+def save_for_review(image_paths, out_mp4, scenes) -> None:
+    """If REVIEW_DIR is set, keep the pictures, prompts and video so they can be downloaded from the workflow run."""
+    folder = os.environ.get("REVIEW_DIR", "").strip()
+    if not folder:
+        return
+    dest = Path(folder)
+    dest.mkdir(parents=True, exist_ok=True)
+    for i, img in enumerate(image_paths, 1):
+        shutil.copy(img, dest / f"scene_{i:02d}.jpg")
+    shutil.copy(out_mp4, dest / "short.mp4")
+    (dest / "scenes.json").write_text(json.dumps(scenes, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
 def main() -> None:
     gemini_client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
     sheet_id = os.environ["GOOGLE_SHEET_ID"]
@@ -567,6 +623,13 @@ def main() -> None:
             bgm_path = None
 
         build_video(image_paths, voice_paths, bgm_path, out_mp4)
+        save_for_review(image_paths, out_mp4, scenes)
+
+        Path("output").mkdir(exist_ok=True)
+        shutil.copy(out_mp4, "output/short.mp4")  # the workflow saves this file so you can download and review it
+        if os.environ.get("DRY_RUN", "").strip().lower() == "true":
+            print("DRY RUN: video saved to output/short.mp4; skipping the YouTube upload and the Sheet update.")
+            return
 
         base_title = ep["hook_te"] or ep["title"]
         if ep["is_last"]:
@@ -584,11 +647,11 @@ def main() -> None:
 
     ws = ep["ws"]
     row_idx = ep["row_idx"]
-    ws.update_cell(row_idx, ep["status_col"], "Posted")
+    sheet_write(ws, row_idx, ep["status_col"], "Posted")
     if ep["posted_date_col"]:
-        ws.update_cell(row_idx, ep["posted_date_col"], ist_now)
+        sheet_write(ws, row_idx, ep["posted_date_col"], ist_now)
     if ep["yt_url_col"]:
-        ws.update_cell(row_idx, ep["yt_url_col"], yt_url)
+        sheet_write(ws, row_idx, ep["yt_url_col"], yt_url)
 
     print(f"Published {ep['episode_id']}: {yt_url}")
 
