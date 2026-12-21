@@ -25,6 +25,11 @@ from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 from PIL import Image, ImageDraw
 
+try:
+    import deities  # detailed iconography of the main gods (deities.py)
+except ImportError:  # the pipeline still works without it, just with less accurate pictures
+    deities = None
+
 DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.readonly"]
 SHEETS_SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
@@ -144,11 +149,18 @@ def fallback_scenes(text: str, deity: str) -> list[dict]:
 
 
 def plan_scenes(gemini_client: genai.Client, ep_id, series_title, part_no, deity, hook_te, summary) -> list[dict]:
+    icon_text = deities.context_for(f"{deity} {series_title} {hook_te} {summary}") if deities else ""
+    icon_block = (
+        "\nSacred appearance reference. Whenever one of these figures appears in an image prompt, describe their look "
+        "fully and exactly as below (the image AI knows nothing else), and never put a god in a scene where they are not part of that line:\n"
+        f"{icon_text}\n"
+    ) if icon_text else ""
     prompt = (
         "You are writing a 35-45 second Telugu YouTube Short about a Hindu mythology story.\n"
         f"Episode: {ep_id} | Series: {series_title} (Part {part_no}) | Deity: {deity}\n"
         f"3-second hook (Telugu): {hook_te}\n"
-        f"Story summary: {summary}\n\n"
+        f"Story summary: {summary}\n"
+        f"{icon_block}\n"
         "Split the narration into 6 to 8 short spoken lines (each 6-14 Telugu words). "
         "The first line must be the hook. For every line also write an English image prompt that "
         "shows a DIFFERENT visual scene matching that exact line (describe characters, place, mood, light; "
@@ -327,7 +339,7 @@ def cloudflare_image(prompt: str, out_path: Path) -> bool:
     headers = {"Authorization": f"Bearer {token}"}
     for attempt in range(3):
         try:
-            r = requests.post(url, headers=headers, json={"prompt": prompt[:1800]}, timeout=120)
+            r = requests.post(url, headers=headers, json={"prompt": prompt[:2000]}, timeout=120)
             if r.status_code == 429:
                 print("WARNING: Cloudflare rate limit / daily quota reached.")
                 time.sleep(5 * (attempt + 1))
@@ -359,7 +371,10 @@ def make_scene_images(scenes: list[dict], deity: str, tmp_dir: Path) -> list[Pat
     last_good: Optional[Path] = None
     for i, scene in enumerate(scenes):
         out = tmp_dir / f"scene_{i:02d}.jpg"
-        prompt = f"{scene['image']}. {deity}. {IMAGE_STYLE}"
+        scene_text = scene["image"][:550]
+        if deities:
+            scene_text = deities.enrich(scene_text, limit=2)
+        prompt = f"{scene_text}. {IMAGE_STYLE}"
         print(f"Scene {i + 1}/{len(scenes)}: generating image...")
         if cloudflare_image(prompt, out):
             last_good = out
