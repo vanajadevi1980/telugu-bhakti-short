@@ -21,7 +21,7 @@ DEITIES = [
         "marker": "kaustubha",
         "supersedes": [],
         "visual": (
-            "Lord Vishnu: deep blue skin like a rain cloud, four arms holding a conch, a discus, a mace and a lotus, "
+            "Lord Vishnu: deep blue skin like a rain cloud, four arms: a white spiral conch shell in the upper left hand, a glowing golden spinning discus ring on a finger of the upper right hand, a mace in the lower right hand, a pink lotus in the lower left hand, "
             "tall golden crown, yellow silk dhoti, Kaustubha jewel and Srivatsa mark on the chest, garland of forest flowers, "
             "gold earrings, white and red U-shaped Vaishnava tilak, serene smiling face; shown standing on a lotus "
             "or reclining on the many-hooded serpent Adisesha on the milky ocean with Goddess Lakshmi at his feet"
@@ -367,10 +367,10 @@ DEITIES = [
     {
         "key": "samudra_manthan",
         "aliases": ["samudra manthan", "samudra manthana", "churning of the ocean", "ocean of milk", "kshirasagara"],
-        "marker": "mandara",
+        "marker": "rocky",
         "supersedes": [],
         "visual": (
-            "Samudra Manthan, the churning of the milky ocean: Mount Mandara used as the churning rod standing on the back of a giant golden tortoise, "
+            "Samudra Manthan, the churning of the milky ocean: Mount Mandara (a huge rocky forested mountain, not a temple) used as the churning rod standing on the back of a giant golden tortoise, "
             "the serpent Vasuki wrapped round it as the rope, gods pulling one end and demons the other, waves of white milk, divine treasures rising"
         ),
     },
@@ -456,10 +456,39 @@ def context_for(text: str, limit: int = 8) -> str:
     return "\n".join(f"- {e['visual']}" for e in items)
 
 
-def enrich(prompt: str, limit: int = 3) -> str:
-    """Append the correct appearance of each god named in an image prompt (unless already described)."""
+def _first_pos(entry: dict, low: str) -> int:
+    best = len(low) + 1
+    for a in entry["aliases"]:
+        if a.isascii():
+            m = re.search(r"(?<![a-z])" + re.escape(a) + r"(?![a-z])", low)
+            pos = m.start() if m else None
+        else:
+            pos = low.find(a) if a in low else None
+        if pos is not None:
+            best = min(best, pos)
+    return best
+
+
+def extras_for(prompt: str, limit: int = 4, budget: int = 1300) -> str:
+    """Correct appearance of each god named in an image prompt.
+
+    Gods are added in the order they are mentioned, skipped if the prompt already describes them,
+    and the total stays within `budget` characters so the whole prompt fits the image model's limit."""
     low = (prompt or "").lower()
-    extra = [e["visual"] for e in matches(prompt)[:limit] if e["marker"].lower() not in low]
-    if not extra:
-        return prompt
-    return f"{prompt.rstrip('. ')}. Accurate sacred iconography: " + " ".join(extra)
+    head = "Accurate sacred iconography: "
+    room = budget - len(head)
+    chosen = []
+    for e in sorted(matches(prompt), key=lambda e: _first_pos(e, low)):
+        if e["marker"].lower() in low:
+            continue
+        if len(chosen) >= limit or len(e["visual"]) + 1 > room:
+            continue
+        chosen.append(e["visual"])
+        room -= len(e["visual"]) + 1
+    return (head + " ".join(chosen)) if chosen else ""
+
+
+def enrich(prompt: str, limit: int = 3) -> str:
+    """Prompt plus the extras (kept for convenience)."""
+    extra = extras_for(prompt, limit)
+    return f"{prompt.rstrip('. ')}. {extra}" if extra else prompt
