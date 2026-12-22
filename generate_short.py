@@ -54,6 +54,10 @@ FPS = 30
 XFADE = 0.5          # seconds of cross-dissolve between scenes
 LINE_PAD = 0.35      # small pause after every spoken line
 FINAL_TAIL = 0.8     # extra time at the very end
+TARGET_MIN, TARGET_AIM, TARGET_MAX = 44.0, 47.0, 52.0   # wanted length of the finished Short, in seconds
+
+LATIN = re.compile(r"[A-Za-z0-9]")          # English letters / digits: the Telugu voice reads these in English
+TELUGU_CHARS = re.compile(r"[\u0C00-\u0C7F]")
 
 IMAGE_STYLE = (
     "ultra detailed traditional Indian devotional painting, intricate gold jewellery and ornaments, ornate temple architecture, "
@@ -149,6 +153,38 @@ def fallback_scenes(text: str, deity: str) -> list[dict]:
     ]
 
 
+def _json_from(resp) -> object:
+    raw = (resp.text or "").strip()
+    raw = re.sub(r"^```(?:json)?|```$", "", raw, flags=re.M).strip()
+    return json.loads(raw)
+
+
+def ensure_telugu(gemini_client: genai.Client, scenes: list[dict]) -> list[dict]:
+    """The Telugu voice reads English letters and digits with an English accent, so none may reach it."""
+    for _ in range(2):
+        bad = [i for i, s in enumerate(scenes) if LATIN.search(s["te"])]
+        if not bad:
+            return scenes
+        print(f"WARNING: {len(bad)} narration line(s) contain English letters or digits; asking Gemini to rewrite them in Telugu script.")
+        prompt = (
+            "Rewrite each Telugu line below using ONLY Telugu script. Transliterate every English word or name into Telugu letters "
+            "and write every number as Telugu words. Keep the meaning and length. "
+            "Return ONLY a JSON array of strings, same order and same count.\n"
+            + json.dumps([scenes[i]["te"] for i in bad], ensure_ascii=False)
+        )
+        resp = gemini_client.models.generate_content(
+            model=GEMINI_MODEL, contents=prompt,
+            config=types.GenerateContentConfig(response_mime_type="application/json"),
+        )
+        fixed = _json_from(resp)
+        if isinstance(fixed, list) and len(fixed) == len(bad):
+            for i, text in zip(bad, fixed):
+                scenes[i]["te"] = str(text).strip()
+    if any(LATIN.search(s["te"]) for s in scenes):
+        raise RuntimeError("Narration still contains English letters or digits after rewriting; not posting.")
+    return scenes
+
+
 def plan_scenes(gemini_client: genai.Client, ep_id, series_title, part_no, deity, hook_te, summary) -> list[dict]:
     icon_text = deities.context_for(f"{deity} {series_title} {hook_te} {summary}") if deities else ""
     icon_block = (
@@ -157,12 +193,15 @@ def plan_scenes(gemini_client: genai.Client, ep_id, series_title, part_no, deity
         f"{icon_text}\n"
     ) if icon_text else ""
     prompt = (
-        "You are writing a 35-45 second Telugu YouTube Short about a Hindu mythology story.\n"
+        "You are writing a 45-50 second Telugu YouTube Short about a Hindu mythology story.\n"
         f"Episode: {ep_id} | Series: {series_title} (Part {part_no}) | Deity: {deity}\n"
         f"3-second hook (Telugu): {hook_te}\n"
         f"Story summary: {summary}\n"
         f"{icon_block}\n"
-        "Split the narration into 6 to 8 short spoken lines (each 6-14 Telugu words). "
+        "Split the narration into 9 to 11 spoken lines of 9-14 Telugu words each (about 110-130 words in total, "
+        "so that it takes 45-50 seconds to speak). IMPORTANT: every Telugu line (\"te\") must be written ONLY in Telugu script: "
+        "transliterate every name and English word into Telugu letters, write every number as Telugu words, and never use "
+        "Latin letters or digits in \"te\". "
         "The first line must be the hook. For every line also write an English image prompt of 55-80 words that "
         "shows a DIFFERENT scene matching that exact line. Every prompt must state: who is in the scene and their exact "
         "appearance (age, face, skin tone, hair, clothing colours, jewellery), their pose and facial expression, the setting "
@@ -176,28 +215,35 @@ def plan_scenes(gemini_client: genai.Client, ep_id, series_title, part_no, deity
         "describe places concretely (for example Mount Mandara is a huge rocky forested mountain, not a temple).\n"
         'Return ONLY a JSON array like [{"te": "...", "image": "..."}] with no markdown.'
     )
+    last_error: Optional[Exception] = None
+    for attempt in range(3):
+        try:
+            resp = gemini_client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=prompt,
+                config=types.GenerateContentConfig(response_mime_type="application/json"),
+            )
+            data = _json_from(resp)
+            scenes = []
+            for item in data:
+                te = str(item.get("te", "")).strip()
+                img = str(item.get("image", "")).strip()
+                if te:
+                    scenes.append({"te": te, "image": img or f"{deity}, sacred mythological scene"})
+            if len(scenes) < 5:
+                raise ValueError("too few scenes returned")
+            return ensure_telugu(gemini_client, scenes[:12])
+        except Exception as exc:
+            last_error = exc
+            print(f"WARNING: scene planning attempt {attempt + 1} failed: {exc}")
+            time.sleep(3)
+
+    # Last resort: the sheet's own text, but only if it is already Telugu (English text would be read in English).
     fallback_text = f"{hook_te} {summary}".strip()
-    try:
-        resp = gemini_client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=prompt,
-            config=types.GenerateContentConfig(response_mime_type="application/json"),
-        )
-        raw = (resp.text or "").strip()
-        raw = re.sub(r"^```(?:json)?|```$", "", raw, flags=re.M).strip()
-        data = json.loads(raw)
-        scenes = []
-        for item in data:
-            te = str(item.get("te", "")).strip()
-            img = str(item.get("image", "")).strip()
-            if te:
-                scenes.append({"te": te, "image": img or f"{deity}, sacred mythological scene"})
-        if len(scenes) >= 3:
-            return scenes[:10]
-        raise ValueError("too few scenes returned")
-    except Exception as exc:
-        print(f"WARNING: scene planning failed ({exc}); splitting the sheet text instead.")
+    if TELUGU_CHARS.search(fallback_text) and not LATIN.search(fallback_text):
+        print("WARNING: using the Telugu text from the sheet instead.")
         return fallback_scenes(fallback_text, deity)
+    raise RuntimeError(f"Could not plan Telugu narration ({last_error}); stopping so an English-sounding video is not posted.")
 
 
 def pick_episode_from_sheet(sheet_id: str, gemini_client: genai.Client):
@@ -269,6 +315,7 @@ def pick_episode_from_sheet(sheet_id: str, gemini_client: genai.Client):
                 "yt_url_col": yt_url_col,
                 "episode_id": ep_id,
                 "title": f"{series_title} - Part {part_no} ({ep_id})",
+                "series_title": series_title,
                 "deity": deity,
                 "hook_te": hook_te,
                 "scenes": scenes,
@@ -421,11 +468,12 @@ def make_scene_images(scenes: list[dict], deity: str, tmp_dir: Path) -> list[Pat
 # --------------------------------------------------------------------------- #
 # Voice (one clip per line, so each image matches its line)
 # --------------------------------------------------------------------------- #
-async def synthesize_voices(scenes: list[dict], voice: str, tmp_dir: Path) -> list[Path]:
+async def synthesize_voices(scenes: list[dict], voice: str, tmp_dir: Path, rate_pct: int = 0) -> list[Path]:
+    rate = f"{rate_pct:+d}%"
     paths = []
     for i, scene in enumerate(scenes):
         out = tmp_dir / f"voice_{i:02d}.mp3"
-        await edge_tts.Communicate(text=scene["te"], voice=voice).save(str(out))
+        await edge_tts.Communicate(text=scene["te"], voice=voice, rate=rate).save(str(out))
         paths.append(out)
     return paths
 
@@ -443,9 +491,98 @@ def probe_duration(path: Path) -> float:
     return float(probe.stdout.strip())
 
 
+def fit_voices(scenes: list[dict], voice: str, tmp_dir: Path) -> tuple[list[Path], float]:
+    """Speak every line, then adjust speed and pauses so the Short lasts about 44-52 seconds."""
+    n = len(scenes)
+    paths = asyncio.run(synthesize_voices(scenes, voice, tmp_dir, 0))
+    speech = sum(probe_duration(p) for p in paths)
+    pad = LINE_PAD
+    total = speech + n * pad + FINAL_TAIL
+    print(f"Speech {speech:.1f}s -> video about {total:.1f}s at normal speed")
+    rate = 0
+    if total < TARGET_MIN or total > TARGET_MAX:
+        aim_speech = TARGET_AIM - n * pad - FINAL_TAIL
+        rate = max(-12, min(15, round((speech / aim_speech - 1) * 100)))
+        if rate != 0:
+            paths = asyncio.run(synthesize_voices(scenes, voice, tmp_dir, rate))
+            speech = sum(probe_duration(p) for p in paths)
+            total = speech + n * pad + FINAL_TAIL
+    if total < TARGET_MIN:  # still short: more breathing room between lines
+        pad = min(1.0, max(LINE_PAD, (TARGET_AIM - speech - FINAL_TAIL) / n))
+        total = speech + n * pad + FINAL_TAIL
+    print(f"Voice speed {rate:+d}%, pause {pad:.2f}s -> video about {total:.1f}s")
+    if total < 38 or total > 58:
+        print("WARNING: the video is outside the wanted 44-52 second range; the story text may need to be longer or shorter.")
+    return paths, pad
+
+
 # --------------------------------------------------------------------------- #
 # Video
 # --------------------------------------------------------------------------- #
+def prepare_font_dir(tmp_dir: Path) -> Optional[Path]:
+    """Folder holding one Noto Sans Telugu font (it also covers English letters and digits)."""
+    roots = [Path("/usr/share/fonts"), Path("/usr/local/share/fonts"), Path.home() / ".fonts",
+             Path.home() / ".local/share/fonts", Path(tempfile.gettempdir()) / "fonts"]
+    found = [p for r in roots if r.exists() for p in r.rglob("*")
+             if p.suffix.lower() in (".ttf", ".otf") and "notosanstelugu" in p.name.lower().replace("_", "").replace(" ", "")
+             and "ui" not in p.name.lower()]
+    found.sort(key=lambda p: ("bold" not in p.name.lower(), "variable" in p.name.lower() or "[" in p.name, len(p.name)))
+    fonts = tmp_dir / "fonts"
+    fonts.mkdir(exist_ok=True)
+    if found:
+        shutil.copy(found[0], fonts / "NotoSansTelugu.ttf")
+        return fonts
+    try:
+        url = "https://raw.githubusercontent.com/google/fonts/main/ofl/notosanstelugu/NotoSansTelugu%5Bwdth%2Cwght%5D.ttf"
+        r = requests.get(url, timeout=60)
+        r.raise_for_status()
+        (fonts / "NotoSansTelugu.ttf").write_bytes(r.content)
+        return fonts
+    except Exception as exc:
+        print(f"WARNING: no Telugu font found and the download failed ({exc}); the on-screen title is skipped.")
+        return None
+
+
+def overlay_filter(overlay: dict) -> Optional[str]:
+    """ffmpeg filter that keeps the series name and part number on screen for the whole Short.
+
+    ffmpeg's drawtext does not shape Telugu conjunct letters correctly, but its subtitle renderer (libass) does,
+    so the text is written as a small .ass subtitle that lasts the whole video."""
+    tmp_dir: Path = overlay["dir"]
+    fonts = prepare_font_dir(tmp_dir)
+    if fonts is None:
+        return None
+    series = " ".join(str(overlay.get("series", "")).split())
+    part_text = f"భాగం {overlay['part']}"
+
+    def block_height(text: str, size: int) -> int:
+        chars_per_line = max(8, int(920 / (size * 0.62)))
+        lines = max(1, -(-len(text) // chars_per_line))
+        return int(lines * size * 1.3) + 44
+
+    series_size = 58 if len(series) <= 20 else 50 if len(series) <= 32 else 44 if len(series) <= 44 else 38
+    series_y = 200                                    # below the Shorts top bar
+    part_size = 88
+    part_y = series_y + (block_height(series, series_size) if series else 0) + 16
+
+    header = (
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1080\nPlayResY: 1920\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, "
+        "StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        f"Style: Series,Noto Sans Telugu,{series_size},&H00FFFFFF,&H00FFFFFF,&H80100808,&H00000000,-1,0,0,0,100,100,0,0,3,18,0,8,80,80,{series_y},1\n"
+        f"Style: Part,Noto Sans Telugu,{part_size},&H006BD3FF,&H006BD3FF,&H80100808,&H00000000,-1,0,0,0,100,100,0,0,3,18,0,8,80,80,{part_y},1\n\n"
+        "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    )
+    events = []
+    if series:
+        events.append(f"Dialogue: 0,0:00:00.00,1:00:00.00,Series,,0,0,0,,{series}")
+    events.append(f"Dialogue: 0,0:00:00.00,1:00:00.00,Part,,0,0,0,,{part_text}")
+    ass_path = tmp_dir / "overlay.ass"
+    ass_path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
+    return f"ass=filename={ass_path}:fontsdir={fonts}"
+
+
 def motion_expr(i: int, n: int) -> str:
     """Alternate slow zoom-in, pan right, zoom-out, pan left for every scene."""
     kind = i % 4
@@ -459,9 +596,10 @@ def motion_expr(i: int, n: int) -> str:
     return f"z='1.14':x='(iw-iw/zoom)*(1-on/{n})':{centre_y}"  # pan left
 
 
-def build_video(image_paths: list[Path], voice_paths: list[Path], bgm_path: Optional[Path], out_mp4: Path) -> None:
+def build_video(image_paths: list[Path], voice_paths: list[Path], bgm_path: Optional[Path], out_mp4: Path,
+                pad: float = LINE_PAD, overlay: Optional[dict] = None) -> None:
     n = len(image_paths)
-    line_durs = [probe_duration(v) + LINE_PAD for v in voice_paths]
+    line_durs = [probe_duration(v) + pad for v in voice_paths]
     line_durs[-1] += FINAL_TAIL
     total = sum(line_durs)
 
@@ -500,6 +638,13 @@ def build_video(image_paths: list[Path], voice_paths: list[Path], bgm_path: Opti
             )
             acc = out_label
 
+    video_label = "[v]"
+    if overlay:
+        overlay_f = overlay_filter(overlay)
+        if overlay_f:
+            filters.append(f"[v]{overlay_f}[vt]")
+            video_label = "[vt]"
+
     # Voice: pad each line to its slot, join, pitch lift, loudness, stereo 48 kHz.
     for i in range(n):
         filters.append(
@@ -529,7 +674,7 @@ def build_video(image_paths: list[Path], voice_paths: list[Path], bgm_path: Opti
 
     cmd += [
         "-filter_complex", ";".join(filters),
-        "-map", "[v]",
+        "-map", video_label,
         "-map", "[a]",
         "-t", f"{total:.2f}",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
@@ -612,7 +757,9 @@ def main() -> None:
         tmp_dir = Path(tmp)
         out_mp4 = tmp_dir / "short.mp4"
 
-        voice_paths = asyncio.run(synthesize_voices(scenes, ep["voice"], tmp_dir))
+        if any(LATIN.search(s["te"]) for s in scenes):
+            raise RuntimeError("Narration contains English letters or digits; not posting a video that would be read in English.")
+        voice_paths, pad = fit_voices(scenes, ep["voice"], tmp_dir)
         image_paths = make_scene_images(scenes, ep["deity"], tmp_dir)
 
         bgm_path: Optional[Path]
@@ -622,7 +769,10 @@ def main() -> None:
             print(f"WARNING: background music unavailable ({exc}); continuing with voice only.")
             bgm_path = None
 
-        build_video(image_paths, voice_paths, bgm_path, out_mp4)
+        build_video(
+            image_paths, voice_paths, bgm_path, out_mp4, pad=pad,
+            overlay={"series": ep["series_title"], "part": ep["part_num"], "dir": tmp_dir},
+        )
         save_for_review(image_paths, out_mp4, scenes)
 
         Path("output").mkdir(exist_ok=True)
