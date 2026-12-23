@@ -47,7 +47,7 @@ MUSIC_TAG_FILES = {
 
 GEMINI_MODEL = "gemini-3.5-flash-lite"
 CF_MODEL = "@cf/black-forest-labs/flux-1-schnell"
-CF_STEPS = 8        # 4 is the default, 8 is the maximum: more detail, about 2x the free-quota cost
+CF_STEPS = int(os.environ.get("CF_STEPS", "4"))   # 4 is what FLUX schnell is built for; each extra step costs more of the free daily quota (max 8)
 
 W, H = 1080, 1920
 FPS = 30
@@ -400,11 +400,24 @@ def save_vertical(raw: bytes, out_path: Path) -> None:
     final.save(out_path, "JPEG", quality=95)
 
 
+CF_STATE = {"disabled": False, "logged": False, "failed_pictures": 0}
+
+
+def _log_cloudflare_error(r) -> None:
+    if not CF_STATE["logged"]:
+        CF_STATE["logged"] = True
+        print(f"Cloudflare answered HTTP {r.status_code}: {r.text[:500]}")
+
+
 def cloudflare_image(prompt: str, out_path: Path) -> bool:
+    """One picture from Cloudflare Workers AI. After a quota or permission error it stops trying for the rest of the run."""
+    if CF_STATE["disabled"]:
+        return False
     account = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
     token = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
     if not account or not token:
         print("WARNING: CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_API_TOKEN not set.")
+        CF_STATE["disabled"] = True
         return False
 
     url = f"https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/{CF_MODEL}"
@@ -412,11 +425,31 @@ def cloudflare_image(prompt: str, out_path: Path) -> bool:
     for attempt in range(3):
         try:
             r = requests.post(url, headers=headers, json={"prompt": prompt[:2040], "steps": CF_STEPS}, timeout=120)
-            if r.status_code == 429:
-                print("WARNING: Cloudflare rate limit / daily quota reached.")
-                time.sleep(5 * (attempt + 1))
+            if r.status_code >= 400:
+                _log_cloudflare_error(r)
+                body = r.text.lower()
+                if "allocation" in body or "neurons" in body or "daily" in body:
+                    CF_STATE["disabled"] = True
+                    print("Cloudflare's free daily allowance is used up (it resets at 00:00 UTC = 05:30 IST). Using the backup image source.")
+                    return False
+                if r.status_code in (401, 403):
+                    CF_STATE["disabled"] = True
+                    print("Cloudflare rejected the API token (check its Workers AI permission). Using the backup image source.")
+                    return False
+                if r.status_code == 429:
+                    # Not the daily allowance: usually a short-term limit or "capacity temporarily exceeded". Wait and retry.
+                    time.sleep(10 * (attempt + 1))
+                    if attempt == 2:
+                        CF_STATE["failed_pictures"] += 1
+                        print(f"Cloudflare is busy (429); this picture comes from the backup source. ({CF_STATE['failed_pictures']}/3)")
+                        if CF_STATE["failed_pictures"] >= 3:
+                            CF_STATE["disabled"] = True
+                            print("Cloudflare keeps refusing; using the backup source for the rest of this video.")
+                    continue
+                if r.status_code < 500:      # a problem with this prompt; retrying will not help
+                    return False
+                time.sleep(3 * (attempt + 1))
                 continue
-            r.raise_for_status()
             if "json" in r.headers.get("content-type", ""):
                 data = r.json()
                 payload = data.get("result", data)
@@ -424,11 +457,30 @@ def cloudflare_image(prompt: str, out_path: Path) -> bool:
             else:
                 raw = r.content
             save_vertical(raw, out_path)
+            CF_STATE["failed_pictures"] = 0
             return True
         except Exception as exc:
             print(f"WARNING: Cloudflare image attempt {attempt + 1} failed: {exc}")
             time.sleep(3 * (attempt + 1))
     return False
+
+
+def backup_image(prompt: str, out_path: Path) -> bool:
+    """Free fallback picture (Pollinations, no key needed) used when Cloudflare cannot make one. Quality is lower."""
+    try:
+        url = (
+            "https://image.pollinations.ai/prompt/" + requests.utils.quote(prompt[:1200])
+            + f"?width=1024&height=1024&model=flux&nologo=true&seed={random.randint(1, 999999)}"
+        )
+        r = requests.get(url, timeout=120)
+        if r.status_code != 200 or "image" not in r.headers.get("content-type", ""):
+            print(f"WARNING: backup image source answered HTTP {r.status_code}: {r.text[:200]!r}")
+            return False
+        save_vertical(r.content, out_path)
+        return True
+    except Exception as exc:
+        print(f"WARNING: backup image source failed: {exc}")
+        return False
 
 
 def placeholder_image(out_path: Path) -> None:
@@ -441,7 +493,7 @@ def placeholder_image(out_path: Path) -> None:
 def make_scene_images(scenes: list[dict], deity: str, tmp_dir: Path) -> list[Path]:
     paths: list[Path] = []
     last_good: Optional[Path] = None
-    made = 0
+    counts = {"cloudflare": 0, "backup": 0, "reused": 0}
     for i, scene in enumerate(scenes):
         out = tmp_dir / f"scene_{i:02d}.jpg"
         scene_text = scene["image"][:550].rstrip(" ,.")
@@ -451,16 +503,24 @@ def make_scene_images(scenes: list[dict], deity: str, tmp_dir: Path) -> list[Pat
         prompt = f"{scene_text}. {extras} {IMAGE_STYLE}".replace("  ", " ")
         print(f"Scene {i + 1}/{len(scenes)}: generating image...")
         if cloudflare_image(prompt, out):
+            counts["cloudflare"] += 1
             last_good = out
-            made += 1
+        elif os.environ.get("ALLOW_BACKUP_IMAGES", "true").strip().lower() != "false" and backup_image(prompt, out):
+            counts["backup"] += 1
+            last_good = out
         elif last_good is not None:
             shutil.copy(last_good, out)  # reuse the previous picture rather than fail
+            counts["reused"] += 1
         else:
             placeholder_image(out)
+            counts["reused"] += 1
         paths.append(out)
+    made = counts["cloudflare"] + counts["backup"]
+    print(f"Pictures: {counts['cloudflare']} from Cloudflare, {counts['backup']} from the backup source, {counts['reused']} reused or placeholder")
     if made < (len(scenes) + 1) // 2:
         raise RuntimeError(
-            f"Only {made} of {len(scenes)} pictures were generated; stopping before upload so a poor video is not posted."
+            f"Only {made} of {len(scenes)} pictures were generated; stopping before upload so a poor video is not posted. "
+            "Check the Cloudflare lines above (usage at dash.cloudflare.com -> AI -> Workers AI)."
         )
     return paths
 
