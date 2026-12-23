@@ -55,6 +55,7 @@ XFADE = 0.5          # seconds of cross-dissolve between scenes
 LINE_PAD = 0.35      # small pause after every spoken line
 FINAL_TAIL = 0.8     # extra time at the very end
 TARGET_MIN, TARGET_AIM, TARGET_MAX = 44.0, 47.0, 52.0   # wanted length of the finished Short, in seconds
+MAX_IMAGES = int(os.environ.get("MAX_IMAGES", "8"))   # pictures per Short; extra spoken lines share a picture
 
 LATIN = re.compile(r"[A-Za-z0-9]")          # English letters / digits: the Telugu voice reads these in English
 TELUGU_CHARS = re.compile(r"[\u0C00-\u0C7F]")
@@ -198,7 +199,7 @@ def plan_scenes(gemini_client: genai.Client, ep_id, series_title, part_no, deity
         f"3-second hook (Telugu): {hook_te}\n"
         f"Story summary: {summary}\n"
         f"{icon_block}\n"
-        "Split the narration into 9 to 11 spoken lines of 9-14 Telugu words each (about 110-130 words in total, "
+        "Split the narration into 8 to 10 spoken lines of 9-14 Telugu words each (about 100-115 words in total, "
         "so that it takes 45-50 seconds to speak). IMPORTANT: every Telugu line (\"te\") must be written ONLY in Telugu script: "
         "transliterate every name and English word into Telugu letters, write every number as Telugu words, and never use "
         "Latin letters or digits in \"te\". "
@@ -216,7 +217,7 @@ def plan_scenes(gemini_client: genai.Client, ep_id, series_title, part_no, deity
         'Return ONLY a JSON array like [{"te": "...", "image": "..."}] with no markdown.'
     )
     last_error: Optional[Exception] = None
-    for attempt in range(3):
+    for attempt in range(4):
         try:
             resp = gemini_client.models.generate_content(
                 model=GEMINI_MODEL,
@@ -236,7 +237,7 @@ def plan_scenes(gemini_client: genai.Client, ep_id, series_title, part_no, deity
         except Exception as exc:
             last_error = exc
             print(f"WARNING: scene planning attempt {attempt + 1} failed: {exc}")
-            time.sleep(3)
+            time.sleep(5 * (attempt + 1))
 
     # Last resort: the sheet's own text, but only if it is already Telugu (English text would be read in English).
     fallback_text = f"{hook_te} {summary}".strip()
@@ -466,21 +467,36 @@ def cloudflare_image(prompt: str, out_path: Path) -> bool:
 
 
 def backup_image(prompt: str, out_path: Path) -> bool:
-    """Free fallback picture (Pollinations, no key needed) used when Cloudflare cannot make one. Quality is lower."""
-    try:
-        url = (
-            "https://image.pollinations.ai/prompt/" + requests.utils.quote(prompt[:1200])
-            + f"?width=1024&height=1024&model=flux&nologo=true&seed={random.randint(1, 999999)}"
-        )
-        r = requests.get(url, timeout=120)
-        if r.status_code != 200 or "image" not in r.headers.get("content-type", ""):
-            print(f"WARNING: backup image source answered HTTP {r.status_code}: {r.text[:200]!r}")
+    """Free fallback picture from Pollinations, used when Cloudflare cannot make one. Quality is lower than Cloudflare's.
+
+    Without a key it allows only about one picture every 45 seconds, so the script waits and retries.
+    A free key from enter.pollinations.ai (secret POLLINATIONS_API_KEY) removes most of that waiting."""
+    key = os.environ.get("POLLINATIONS_API_KEY", "").strip()
+    text = requests.utils.quote(prompt[:1200])
+    seed = random.randint(1, 999999)
+    if key:
+        url = f"https://gen.pollinations.ai/image/{text}?model=flux&width=1024&height=1024&nologo=true&seed={seed}&key={key}"
+    else:
+        url = f"https://image.pollinations.ai/prompt/{text}?width=1024&height=1024&model=flux&nologo=true&seed={seed}"
+    for attempt in range(3):
+        try:
+            r = requests.get(url, timeout=180)
+            if r.status_code == 200 and "image" in r.headers.get("content-type", ""):
+                save_vertical(r.content, out_path)
+                return True
+            body = r.text[:300]
+            m = re.search(r"[Rr]etry after (\d+)\s*s", body)
+            if r.status_code in (402, 429) and m and attempt < 2:
+                wait = min(int(m.group(1)) + 3, 70)
+                print(f"Backup picture source is rate-limited; waiting {wait}s...")
+                time.sleep(wait)
+                continue
+            print(f"WARNING: backup image source answered HTTP {r.status_code}: {body!r}")
             return False
-        save_vertical(r.content, out_path)
-        return True
-    except Exception as exc:
-        print(f"WARNING: backup image source failed: {exc}")
-        return False
+        except Exception as exc:
+            print(f"WARNING: backup image source failed: {str(exc).replace(key, '***') if key else exc}")
+            time.sleep(5)
+    return False
 
 
 def placeholder_image(out_path: Path) -> None:
@@ -656,11 +672,30 @@ def motion_expr(i: int, n: int) -> str:
     return f"z='1.14':x='(iw-iw/zoom)*(1-on/{n})':{centre_y}"  # pan left
 
 
+def assign_groups(n_lines: int, max_images: int) -> list[list[int]]:
+    """Which spoken lines share one picture (never more than max_images pictures; lines stay in order)."""
+    max_images = max(1, max_images)
+    if n_lines <= max_images:
+        return [[i] for i in range(n_lines)]
+    base, extra = divmod(n_lines, max_images)
+    groups, start = [], 0
+    for g in range(max_images):
+        size = base + (1 if g < extra else 0)
+        groups.append(list(range(start, start + size)))
+        start += size
+    return groups
+
+
 def build_video(image_paths: list[Path], voice_paths: list[Path], bgm_path: Optional[Path], out_mp4: Path,
-                pad: float = LINE_PAD, overlay: Optional[dict] = None) -> None:
-    n = len(image_paths)
+                pad: float = LINE_PAD, overlay: Optional[dict] = None, groups: Optional[list[list[int]]] = None) -> None:
+    m = len(image_paths)                 # pictures
+    n = len(voice_paths)                 # spoken lines
+    if groups is None:
+        groups = [[i] for i in range(n)]
+    assert len(groups) == m, "one group of lines per picture is required"
     line_durs = [probe_duration(v) + pad for v in voice_paths]
     line_durs[-1] += FINAL_TAIL
+    pic_durs = [sum(line_durs[j] for j in g) for g in groups]
     total = sum(line_durs)
 
     cmd = ["ffmpeg", "-y"]
@@ -670,14 +705,14 @@ def build_video(image_paths: list[Path], voice_paths: list[Path], bgm_path: Opti
         cmd += ["-i", str(v)]
     if bgm_path is not None:
         cmd += ["-stream_loop", "-1", "-i", str(bgm_path)]
-    bgm_idx = 2 * n
+    bgm_idx = m + n
 
     filters: list[str] = []
 
-    # One moving clip per image. Every clip except the last runs XFADE seconds longer,
-    # so the dissolve into the next scene happens at the start of the next spoken line.
-    for i in range(n):
-        clip_len = line_durs[i] + (XFADE if i < n - 1 else 0.0)
+    # One moving clip per picture. Every clip except the last runs XFADE seconds longer,
+    # so the dissolve into the next picture happens as the next spoken line starts.
+    for i in range(m):
+        clip_len = pic_durs[i] + (XFADE if i < m - 1 else 0.0)
         frames = max(2, round(clip_len * FPS))
         filters.append(
             f"[{i}:v]scale={W * 2}:{H * 2}:flags=lanczos,setsar=1,"
@@ -685,14 +720,14 @@ def build_video(image_paths: list[Path], voice_paths: list[Path], bgm_path: Opti
             f"format=yuv420p,setsar=1,settb=AVTB[v{i}]"
         )
 
-    if n == 1:
+    if m == 1:
         filters.append("[v0]null[v]")
     else:
         acc = "v0"
         elapsed = 0.0
-        for i in range(1, n):
-            elapsed += line_durs[i - 1]
-            out_label = "v" if i == n - 1 else f"x{i}"
+        for i in range(1, m):
+            elapsed += pic_durs[i - 1]
+            out_label = "v" if i == m - 1 else f"x{i}"
             filters.append(
                 f"[{acc}][v{i}]xfade=transition=fade:duration={XFADE}:offset={elapsed:.3f}[{out_label}]"
             )
@@ -708,7 +743,7 @@ def build_video(image_paths: list[Path], voice_paths: list[Path], bgm_path: Opti
     # Voice: pad each line to its slot, join, pitch lift, loudness, stereo 48 kHz.
     for i in range(n):
         filters.append(
-            f"[{n + i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=mono,"
+            f"[{m + i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=mono,"
             f"apad=whole_dur={line_durs[i]:.3f}[l{i}]"
         )
     joined = "".join(f"[l{i}]" for i in range(n))
@@ -820,7 +855,13 @@ def main() -> None:
         if any(LATIN.search(s["te"]) for s in scenes):
             raise RuntimeError("Narration contains English letters or digits; not posting a video that would be read in English.")
         voice_paths, pad = fit_voices(scenes, ep["voice"], tmp_dir)
-        image_paths = make_scene_images(scenes, ep["deity"], tmp_dir)
+        has_outro = not ep["is_last"]
+        story_lines = len(scenes) - (1 if has_outro else 0)
+        groups = assign_groups(story_lines, MAX_IMAGES - (1 if has_outro else 0))
+        if has_outro:
+            groups.append([len(scenes) - 1])
+        print(f"{len(scenes)} spoken lines share {len(groups)} pictures")
+        image_paths = make_scene_images([scenes[g[0]] for g in groups], ep["deity"], tmp_dir)
 
         bgm_path: Optional[Path]
         try:
@@ -832,6 +873,7 @@ def main() -> None:
         build_video(
             image_paths, voice_paths, bgm_path, out_mp4, pad=pad,
             overlay={"series": ep["series_title"], "part": ep["part_num"], "dir": tmp_dir},
+            groups=groups,
         )
         save_for_review(image_paths, out_mp4, scenes)
 
