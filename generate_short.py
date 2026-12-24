@@ -62,7 +62,7 @@ TELUGU_CHARS = re.compile(r"[\u0C00-\u0C7F]")
 IMAGE_STYLE = (
     "ultra detailed traditional Indian devotional painting, intricate gold jewellery and ornaments, ornate temple architecture, "
     "rich saturated colors, glowing golden volumetric light, expressive faces and eyes, sharp focus, cinematic depth, masterpiece, "
-    "main subject large and centered, no text, no letters, no watermark"
+    "fully and modestly dressed in traditional clothing, main subject large and centered, no text, no letters, no watermark"
 )
 
 TELUGU_NUMS = {
@@ -159,6 +159,52 @@ def _json_from(resp) -> object:
     return json.loads(raw)
 
 
+GEMINI_WAITS = [10, 20, 40, 60, 90]   # seconds to wait after each failed attempt (about 3.5 minutes in all)
+
+
+def _fallback_models(gemini_client: genai.Client) -> list[str]:
+    """Other Flash models to try when the main one says 'high demand'. Override with GEMINI_FALLBACK_MODELS=a,b."""
+    extra = [m.strip() for m in os.environ.get("GEMINI_FALLBACK_MODELS", "").split(",") if m.strip()]
+    if extra:
+        return extra
+    try:
+        names = []
+        for m in gemini_client.models.list():
+            n = (getattr(m, "name", "") or "").replace("models/", "")
+            actions = getattr(m, "supported_actions", None) or []
+            skip = ("image", "tts", "live", "audio", "embed", "native", "robotics", "exp", "vision", "computer")
+            if "flash" in n and n != GEMINI_MODEL and not any(s in n for s in skip) and (not actions or "generateContent" in actions):
+                names.append(n)
+        names.sort(key=lambda n: ("latest" not in n, "lite" in n, n))
+        return names[:3]
+    except Exception as exc:
+        print(f"WARNING: could not list other Gemini models: {str(exc)[:120]}")
+        return []
+
+
+def gemini_json(gemini_client: genai.Client, prompt: str):
+    """Ask Gemini for JSON. 'High demand' (503) spikes can last minutes, so wait between attempts and rotate models."""
+    models = [GEMINI_MODEL]
+    last: Optional[Exception] = None
+    for attempt in range(len(GEMINI_WAITS) + 1):
+        if attempt == 2:
+            models += _fallback_models(gemini_client)
+        model = GEMINI_MODEL if attempt < 2 else models[attempt % len(models)]
+        try:
+            resp = gemini_client.models.generate_content(
+                model=model,
+                contents=prompt,
+                config=types.GenerateContentConfig(response_mime_type="application/json"),
+            )
+            return _json_from(resp)
+        except Exception as exc:
+            last = exc
+            print(f"WARNING: Gemini ({model}) attempt {attempt + 1} failed: {str(exc)[:160]}")
+            if attempt < len(GEMINI_WAITS):
+                time.sleep(GEMINI_WAITS[attempt])
+    raise last
+
+
 def ensure_telugu(gemini_client: genai.Client, scenes: list[dict]) -> list[dict]:
     """The Telugu voice reads English letters and digits with an English accent, so none may reach it."""
     for _ in range(2):
@@ -172,11 +218,7 @@ def ensure_telugu(gemini_client: genai.Client, scenes: list[dict]) -> list[dict]
             "Return ONLY a JSON array of strings, same order and same count.\n"
             + json.dumps([scenes[i]["te"] for i in bad], ensure_ascii=False)
         )
-        resp = gemini_client.models.generate_content(
-            model=GEMINI_MODEL, contents=prompt,
-            config=types.GenerateContentConfig(response_mime_type="application/json"),
-        )
-        fixed = _json_from(resp)
+        fixed = gemini_json(gemini_client, prompt)
         if isinstance(fixed, list) and len(fixed) == len(bad):
             for i, text in zip(bad, fixed):
                 scenes[i]["te"] = str(text).strip()
@@ -198,7 +240,7 @@ def plan_scenes(gemini_client: genai.Client, ep_id, series_title, part_no, deity
         f"3-second hook (Telugu): {hook_te}\n"
         f"Story summary: {summary}\n"
         f"{icon_block}\n"
-        "Split the narration into 9 to 11 spoken lines of 9-14 Telugu words each (about 110-130 words in total, "
+        "Split the narration into 8 to 10 spoken lines of 9-14 Telugu words each (about 100-115 words in total, "
         "so that it takes 45-50 seconds to speak). IMPORTANT: every Telugu line (\"te\") must be written ONLY in Telugu script: "
         "transliterate every name and English word into Telugu letters, write every number as Telugu words, and never use "
         "Latin letters or digits in \"te\". "
@@ -213,17 +255,14 @@ def plan_scenes(gemini_client: genai.Client, ep_id, series_title, part_no, deity
         "the FIRST image must be a dramatic close-up that grabs attention; vary the shot type and setting from image to image "
         "(close-up, medium, wide, low angle, aerial) and never repeat the same composition twice in a row; "
         "describe places concretely (for example Mount Mandara is a huge rocky forested mountain, not a temple).\n"
+        "Every figure must be fully and modestly dressed in traditional clothing (dhoti, saree, upper cloth) and shown standing or "
+        "seated upright; never nude, and no revealing or wide-legged poses.\n"
         'Return ONLY a JSON array like [{"te": "...", "image": "..."}] with no markdown.'
     )
     last_error: Optional[Exception] = None
-    for attempt in range(3):
+    for attempt in range(2):
         try:
-            resp = gemini_client.models.generate_content(
-                model=GEMINI_MODEL,
-                contents=prompt,
-                config=types.GenerateContentConfig(response_mime_type="application/json"),
-            )
-            data = _json_from(resp)
+            data = gemini_json(gemini_client, prompt)
             scenes = []
             for item in data:
                 te = str(item.get("te", "")).strip()
@@ -505,7 +544,7 @@ def make_scene_images(scenes: list[dict], deity: str, tmp_dir: Path) -> list[Pat
         if cloudflare_image(prompt, out):
             counts["cloudflare"] += 1
             last_good = out
-        elif os.environ.get("ALLOW_BACKUP_IMAGES", "true").strip().lower() != "false" and backup_image(prompt, out):
+        elif os.environ.get("ALLOW_BACKUP_IMAGES", "false").strip().lower() != "false" and backup_image(prompt, out):
             counts["backup"] += 1
             last_good = out
         elif last_good is not None:
@@ -517,7 +556,7 @@ def make_scene_images(scenes: list[dict], deity: str, tmp_dir: Path) -> list[Pat
         paths.append(out)
     made = counts["cloudflare"] + counts["backup"]
     print(f"Pictures: {counts['cloudflare']} from Cloudflare, {counts['backup']} from the backup source, {counts['reused']} reused or placeholder")
-    if made < (len(scenes) + 1) // 2:
+    if counts["reused"] > 1 or made < len(scenes) - 1:
         raise RuntimeError(
             f"Only {made} of {len(scenes)} pictures were generated; stopping before upload so a poor video is not posted. "
             "Check the Cloudflare lines above (usage at dash.cloudflare.com -> AI -> Workers AI)."
@@ -620,9 +659,9 @@ def overlay_filter(overlay: dict) -> Optional[str]:
         lines = max(1, -(-len(text) // chars_per_line))
         return int(lines * size * 1.3) + 44
 
-    series_size = 58 if len(series) <= 20 else 50 if len(series) <= 32 else 44 if len(series) <= 44 else 38
+    series_size = 68 if len(series) <= 20 else 58 if len(series) <= 32 else 50 if len(series) <= 44 else 42
     series_y = 200                                    # below the Shorts top bar
-    part_size = 88
+    part_size = 108
     part_y = series_y + (block_height(series, series_size) if series else 0) + 16
 
     header = (

@@ -35,7 +35,7 @@ DEITIES = [
         "visual": (
             "Lord Narasimha, the man-lion avatar of Vishnu: powerful muscular human body with a fierce lion head, "
             "huge golden mane, glowing wide eyes, open mouth with curved fangs, long sharp claws, golden-orange skin, "
-            "four arms with a conch and a discus in the upper hands, gold crown, flower garlands, yellow dhoti, "
+            "four arms with a conch and a discus in the upper hands, gold crown, flower garlands, a full yellow silk dhoti covering the waist and legs down to the ankles, "
             "fiery divine aura, emerging from a carved stone pillar, stylized devotional art with no blood and no gore"
         ),
     },
