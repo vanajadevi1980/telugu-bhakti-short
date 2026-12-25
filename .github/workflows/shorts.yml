@@ -2,9 +2,9 @@ name: Telugu Bhakti Shorts Pipeline
 
 on:
   schedule:
-    - cron: "30 0 * * *"   # 06:00 AM IST
-    - cron: "0 7 * * *"    # 12:30 PM IST
-    - cron: "30 13 * * *"  # 07:00 PM IST
+    - cron: "47 8 * * *"    # 14:17 IST
+    - cron: "23 15 * * *"   # 20:53 IST
+    - cron: "47 21 * * *"   # 03:17 IST
   workflow_dispatch: {}
 
 permissions:

@@ -355,6 +355,8 @@ def pick_episode_from_sheet(sheet_id: str, gemini_client: genai.Client):
                 "episode_id": ep_id,
                 "title": f"{series_title} - Part {part_no} ({ep_id})",
                 "series_title": series_title,
+                "summary": summary,
+                "last_scheduled": latest_scheduled_ist(values, col),
                 "deity": deity,
                 "hook_te": hook_te,
                 "scenes": scenes,
@@ -787,7 +789,130 @@ def build_video(image_paths: list[Path], voice_paths: list[Path], bgm_path: Opti
 # --------------------------------------------------------------------------- #
 # YouTube
 # --------------------------------------------------------------------------- #
-def upload_to_youtube(video_path: Path, title: str, description: str) -> str:
+IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
+PUBLISH_SLOTS = os.environ.get("PUBLISH_SLOTS", "06:00,12:30,19:00")       # IST times at which Shorts go public
+SCHEDULE_PUBLISH = os.environ.get("SCHEDULE_PUBLISH", "true").strip().lower() != "false"
+_STAMP = re.compile(r"(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}) IST")
+
+
+def latest_scheduled_ist(values, col) -> Optional[dt.datetime]:
+    """Latest go-live time already recorded in the sheet's Posted_Date column."""
+    c = col.get("Posted_Date")
+    if not c:
+        return None
+    now = dt.datetime.now(IST)
+    best = None
+    for row in values:
+        if len(row) < c:
+            continue
+        m = _STAMP.search(row[c - 1])
+        if not m:
+            continue
+        when = dt.datetime.strptime(f"{m.group(1)} {m.group(2)}", "%Y-%m-%d %H:%M").replace(tzinfo=IST)
+        if when > now + dt.timedelta(days=4):      # ignore typos far in the future
+            continue
+        if best is None or when > best:
+            best = when
+    return best
+
+
+def next_publish_time(now: dt.datetime, last: Optional[dt.datetime]) -> dt.datetime:
+    """The next free go-live slot: after now + 20 minutes and after the last slot already used."""
+    earliest = now + dt.timedelta(minutes=20)
+    if last is not None and last + dt.timedelta(minutes=1) > earliest:
+        earliest = last + dt.timedelta(minutes=1)
+    slots = sorted(tuple(int(x) for x in s.strip().split(":")) for s in PUBLISH_SLOTS.split(",") if s.strip())
+    start = earliest.astimezone(IST).date()
+    for d in range(10):
+        day = start + dt.timedelta(days=d)
+        for h, m in slots:
+            cand = dt.datetime(day.year, day.month, day.day, h, m, tzinfo=IST)
+            if cand >= earliest:
+                return cand
+    return earliest
+
+
+def compose_title(english: str, telugu: str, part: int, is_last: bool) -> str:
+    """English first (so English searches find it), then the Telugu hook, then the part number. At most 100 characters."""
+    tail = " #Shorts"
+    suffix = "" if is_last else f" | Part {part} | భాగం {part}"
+    en = " ".join(english.split()).strip(" |-,.")
+    if len(en) > 52:
+        en = en[:52].rsplit(" ", 1)[0]
+    room = 100 - len(en) - len(suffix) - len(tail) - 3
+    te = ""
+    if room >= 12:
+        for w in telugu.split():
+            cand = f"{te} {w}".strip()
+            if len(cand) > room:
+                break
+            te = cand
+    middle = f" | {te}" if te else ""
+    return f"{en}{middle}{suffix}{tail}"[:100]
+
+
+def build_metadata(gemini_client: genai.Client, ep: dict) -> dict:
+    """Title, description and tags in English AND Telugu."""
+    skip = {"lord", "goddess", "sri", "and", "the"}
+    deity_words = [w for w in re.findall(r"[A-Za-z]+", ep["deity"]) if w.lower() not in skip]
+    series = ep["series_title"]
+    part = ep["part_num"]
+    en_title = en_desc = ""
+    en_tags: list[str] = []
+    prompt = (
+        "Write YouTube metadata IN ENGLISH for a Telugu-language devotional Short.\n"
+        f"Series: {series} | Part {part} | Deity: {ep['deity']}\n"
+        f"Telugu hook (for context only): {ep['hook_te']}\n"
+        f"Story summary: {ep.get('summary', '')}\n"
+        'Return ONLY JSON: {"title": "...", "description": "...", "tags": ["..."]}. '
+        "title: max 55 characters, curious and honest, no hashtags, no part number. "
+        "description: 2-3 sentences (about 300 characters) telling English-speaking viewers what the story is about and that it is narrated in Telugu. "
+        "tags: 8 short English search keywords."
+    )
+    try:
+        resp = gemini_client.models.generate_content(
+            model=GEMINI_MODEL, contents=prompt,
+            config=types.GenerateContentConfig(response_mime_type="application/json"),
+        )
+        data = _json_from(resp)
+        en_title = " ".join(str(data.get("title", "")).split())
+        en_desc = " ".join(str(data.get("description", "")).split())
+        en_tags = [str(x).strip() for x in (data.get("tags") or []) if str(x).strip()][:10]
+    except Exception as exc:
+        print(f"WARNING: English title/description from Gemini failed ({str(exc)[:100]}); using the sheet text.")
+    if not en_title or TELUGU_CHARS.search(en_title):
+        en_title = f"{series} | {' & '.join(deity_words[:2])} Story" if deity_words else series
+    summary = (ep.get("summary") or "").strip()
+    if not en_desc or TELUGU_CHARS.search(en_desc):
+        en_desc = summary if (summary and not TELUGU_CHARS.search(summary)) else f"A Telugu devotional story from the Puranas: {series}."
+
+    title = compose_title(en_title, ep["hook_te"] or "", part, ep["is_last"])
+    hashtags = ["#Shorts", "#TeluguBhakti"] + [f"#{w}" for w in deity_words[:2]] + ["#HinduMythology", "#Puranas", "#TeluguStories"]
+    lines = [en_desc, ""]
+    if not ep["is_last"]:
+        lines += [f"Part {part} of \u201c{series}\u201d. Subscribe for the next part! | భాగం {part} - తర్వాతి భాగం కోసం సబ్స్క్రైబ్ చేయండి!", ""]
+    else:
+        lines += [f"\u201c{series}\u201d", ""]
+    lines += ["తెలుగు కథనం:", ep["narration"], "", " ".join(hashtags)]
+    description = "\n".join(lines)[:4900]
+
+    base_tags = ["Telugu Shorts", "Telugu Bhakti", "Bhakti Shorts", "Hindu Mythology", "Puranas", "Telugu Stories",
+                 "Telugu Devotional", "తెలుగు భక్తి", "పురాణ కథలు", "భక్తి కథలు"]
+    tags, seen, size = [], set(), 0
+    for tag in en_tags + deity_words + [series] + base_tags:
+        key = tag.lower()
+        if key in seen or len(tag) > 60:
+            continue
+        if size + len(tag) + 3 > 450:
+            break
+        seen.add(key)
+        tags.append(tag)
+        size += len(tag) + 3
+    return {"title": title, "description": description, "tags": tags}
+
+
+def upload_to_youtube(video_path: Path, title: str, description: str,
+                      tags: Optional[list] = None, publish_at: Optional[str] = None) -> str:
     creds = Credentials(
         token=None,
         refresh_token=os.environ["YOUTUBE_REFRESH_TOKEN"],
@@ -799,17 +924,21 @@ def upload_to_youtube(video_path: Path, title: str, description: str) -> str:
     creds.refresh(Request())
 
     youtube = build("youtube", "v3", credentials=creds)
+    status = {"selfDeclaredMadeForKids": False}
+    if publish_at:                       # uploaded now, goes public by itself at the exact time
+        status.update({"privacyStatus": "private", "publishAt": publish_at})
+    else:
+        status["privacyStatus"] = "public"
     body = {
         "snippet": {
             "title": title[:100],
             "description": description,
-            "tags": ["TeluguShorts", "Bhakti", "Puranas", "HinduMythology", "Shorts"],
+            "tags": tags or ["Telugu Shorts", "Telugu Bhakti", "Puranas", "Hindu Mythology"],
             "categoryId": "22",
+            "defaultLanguage": "te",
+            "defaultAudioLanguage": "te",
         },
-        "status": {
-            "privacyStatus": "public",
-            "selfDeclaredMadeForKids": False,
-        },
+        "status": status,
     }
     media = MediaFileUpload(str(video_path), mimetype="video/mp4", resumable=True)
     response = youtube.videos().insert(part="snippet,status", body=body, media_body=media).execute()
@@ -880,19 +1009,18 @@ def main() -> None:
             print("DRY RUN: video saved to output/short.mp4; skipping the YouTube upload and the Sheet update.")
             return
 
-        base_title = ep["hook_te"] or ep["title"]
-        if ep["is_last"]:
-            yt_title = f"{base_title[:90]} #Shorts"
-            part_line = ""
-        else:
-            suffix = f" | భాగం {ep['part_num']} #Shorts"
-            yt_title = f"{base_title[:100 - len(suffix)]}{suffix}"
-            part_line = f"భాగం {ep['part_num']} - తర్వాతి భాగం కోసం సబ్స్క్రైబ్ చేయండి!\n\n"
-        yt_desc = f"{part_line}{ep['narration']}\n\n#TeluguBhakti #Puranas #Shorts"
-        video_id = upload_to_youtube(out_mp4, yt_title, yt_desc)
+        meta = build_metadata(gemini_client, ep)
+        publish_ist = None
+        publish_at = None
+        if SCHEDULE_PUBLISH:
+            publish_ist = next_publish_time(dt.datetime.now(IST), ep["last_scheduled"])
+            publish_at = publish_ist.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+            print(f"Title: {meta['title']}")
+            print(f"Scheduled to go public at {publish_ist:%Y-%m-%d %H:%M} IST")
+        video_id = upload_to_youtube(out_mp4, meta["title"], meta["description"], meta["tags"], publish_at)
 
     yt_url = f"https://youtube.com/shorts/{video_id}"
-    ist_now = dt.datetime.now(dt.timezone(dt.timedelta(hours=5, minutes=30))).strftime("%Y-%m-%d %H:%M IST")
+    ist_now = (publish_ist or dt.datetime.now(IST)).strftime("%Y-%m-%d %H:%M IST")
 
     ws = ep["ws"]
     row_idx = ep["row_idx"]
