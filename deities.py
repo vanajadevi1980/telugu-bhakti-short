@@ -249,6 +249,16 @@ DEITIES = [
             "beside Krishna under a Kadamba tree"
         ),
     },
+    {
+        "key": "kubera",
+        "aliases": ["kubera", "kuber", "కుబేర", "కుబేరుడు"],
+        "marker": "treasure pot",
+        "supersedes": [],
+        "visual": (
+            "Kubera, lord of sacred wealth: stout benevolent deity with golden-fair skin, ornate gold crown and jewels, "
+            "rich silk dhoti, holding a treasure pot (nidhi) and mace, glowing temple treasury aura"
+        ),
+    },
     # ------------------------------------------------------------------ Family of Shiva, Hanuman, other gods
     {
         "key": "ganesha",
