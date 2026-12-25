@@ -832,72 +832,88 @@ def next_publish_time(now: dt.datetime, last: Optional[dt.datetime]) -> dt.datet
     return earliest
 
 
-def compose_title(english: str, telugu: str, part: int, is_last: bool) -> str:
-    """English first (so English searches find it), then the Telugu hook, then the part number. At most 100 characters."""
+def compose_title(telugu_hook: str, series_te: str, deity_en: str, part: int, is_last: bool) -> str:
+    """Telugu-first title with English deity name, part marker, and #Shorts (<= 100 chars)."""
     tail = " #Shorts"
-    suffix = "" if is_last else f" | Part {part} | భాగం {part}"
-    en = " ".join(english.split()).strip(" |-,.")
-    if len(en) > 52:
-        en = en[:52].rsplit(" ", 1)[0]
-    room = 100 - len(en) - len(suffix) - len(tail) - 3
-    te = ""
-    if room >= 12:
-        for w in telugu.split():
-            cand = f"{te} {w}".strip()
-            if len(cand) > room:
-                break
-            te = cand
-    middle = f" | {te}" if te else ""
-    return f"{en}{middle}{suffix}{tail}"[:100]
+    part_tag = "" if is_last else f" | భాగం {part}"
+    deity_part = f" ({deity_en})" if deity_en else ""
+    te_main = " ".join((telugu_hook or series_te).split()).strip(" |-,.")
+
+    fixed_len = len(deity_part) + len(part_tag) + len(tail)
+    max_te = max(16, 100 - fixed_len)
+    if len(te_main) > max_te:
+        te_main = te_main[:max_te].rsplit(" ", 1)[0].strip(" |-,.") or te_main[:max_te]
+
+    title = f"{te_main}{deity_part}{part_tag}{tail}"
+    if len(title) > 100 and deity_part:
+        short_deity = f" {deity_en.split()[0]}"
+        max_te = max(16, 100 - len(short_deity) - len(part_tag) - len(tail))
+        te_main = te_main[:max_te].rsplit(" ", 1)[0].strip(" |-,.") or te_main[:max_te]
+        title = f"{te_main}{short_deity}{part_tag}{tail}"
+    return title[:100]
 
 
 def build_metadata(gemini_client: genai.Client, ep: dict) -> dict:
-    """Title, description and tags in English AND Telugu."""
+    """Telugu-first title and description with English deity in title and English translation at the end."""
     skip = {"lord", "goddess", "sri", "and", "the"}
     deity_words = [w for w in re.findall(r"[A-Za-z]+", ep["deity"]) if w.lower() not in skip]
+    deity_en = " & ".join(dict.fromkeys(deity_words[:2]))
+
     series = ep["series_title"]
     part = ep["part_num"]
-    en_title = en_desc = ""
+    hook_te = (ep.get("hook_te") or "").strip()
+    summary = (ep.get("summary") or "").strip()
+
+    te_lead = ""
+    en_translation = ""
     en_tags: list[str] = []
+
     prompt = (
-        "Write YouTube metadata IN ENGLISH for a Telugu-language devotional Short.\n"
+        "You are writing metadata for a Telugu-language Hindu mythology YouTube Short.\n"
         f"Series: {series} | Part {part} | Deity: {ep['deity']}\n"
-        f"Telugu hook (for context only): {ep['hook_te']}\n"
-        f"Story summary: {ep.get('summary', '')}\n"
-        'Return ONLY JSON: {"title": "...", "description": "...", "tags": ["..."]}. '
-        "title: max 55 characters, curious and honest, no hashtags, no part number. "
-        "description: 2-3 sentences (about 300 characters) telling English-speaking viewers what the story is about and that it is narrated in Telugu. "
+        f"Telugu hook: {hook_te}\n"
+        f"Story summary: {summary}\n"
+        f"Telugu narration: {ep['narration']}\n"
+        'Return ONLY JSON: {"te_lead": "...", "en_translation": "...", "tags": ["..."]}. '
+        "te_lead: 1-2 short Telugu sentences introducing the mystery/story (Telugu script only). "
+        "en_translation: natural English translation of the Telugu story/narration (3-5 sentences, mentioning it is narrated in Telugu). "
         "tags: 8 short English search keywords."
     )
     try:
         resp = gemini_client.models.generate_content(
-            model=GEMINI_MODEL, contents=prompt,
+            model=GEMINI_MODEL,
+            contents=prompt,
             config=types.GenerateContentConfig(response_mime_type="application/json"),
         )
         data = _json_from(resp)
-        en_title = " ".join(str(data.get("title", "")).split())
-        en_desc = " ".join(str(data.get("description", "")).split())
+        te_lead = " ".join(str(data.get("te_lead", "")).split())
+        en_translation = " ".join(str(data.get("en_translation", "")).split())
         en_tags = [str(x).strip() for x in (data.get("tags") or []) if str(x).strip()][:10]
     except Exception as exc:
-        print(f"WARNING: English title/description from Gemini failed ({str(exc)[:100]}); using the sheet text.")
-    if not en_title or TELUGU_CHARS.search(en_title):
-        en_title = f"{series} | {' & '.join(deity_words[:2])} Story" if deity_words else series
-    summary = (ep.get("summary") or "").strip()
-    if not en_desc or TELUGU_CHARS.search(en_desc):
-        en_desc = summary if (summary and not TELUGU_CHARS.search(summary)) else f"A Telugu devotional story from the Puranas: {series}."
+        print(f"WARNING: metadata generation from Gemini failed ({str(exc)[:100]}); using fallbacks.")
 
-    title = compose_title(en_title, ep["hook_te"] or "", part, ep["is_last"])
+    if not te_lead:
+        te_lead = hook_te or f"{series} - భాగం {part}"
+    if not en_translation or TELUGU_CHARS.search(en_translation):
+        base_en = summary if (summary and not TELUGU_CHARS.search(summary)) else f"Devotional story from the Puranas: {series}."
+        en_translation = f"{base_en} (Narrated in Telugu.)"
+
+    title = compose_title(hook_te, series, deity_en, part, ep["is_last"])
     hashtags = ["#Shorts", "#TeluguBhakti"] + [f"#{w}" for w in deity_words[:2]] + ["#HinduMythology", "#Puranas", "#TeluguStories"]
-    lines = [en_desc, ""]
+
+    lines = [te_lead, "", "తెలుగు కథనం:", ep["narration"], ""]
     if not ep["is_last"]:
-        lines += [f"Part {part} of \u201c{series}\u201d. Subscribe for the next part! | భాగం {part} - తర్వాతి భాగం కోసం సబ్స్క్రైబ్ చేయండి!", ""]
-    else:
-        lines += [f"\u201c{series}\u201d", ""]
-    lines += ["తెలుగు కథనం:", ep["narration"], "", " ".join(hashtags)]
+        lines += [f"భాగం {part} - తర్వాతి భాగం కోసం సబ్స్క్రైబ్ చేయండి!", ""]
+    lines += ["English Translation:", en_translation]
+    if not ep["is_last"]:
+        lines += [f"Part {part} of \"{series}\". Subscribe for the next part."]
+    lines += ["", " ".join(hashtags)]
     description = "\n".join(lines)[:4900]
 
-    base_tags = ["Telugu Shorts", "Telugu Bhakti", "Bhakti Shorts", "Hindu Mythology", "Puranas", "Telugu Stories",
-                 "Telugu Devotional", "తెలుగు భక్తి", "పురాణ కథలు", "భక్తి కథలు"]
+    base_tags = [
+        "Telugu Shorts", "Telugu Bhakti", "Bhakti Shorts", "Hindu Mythology", "Puranas",
+        "Telugu Stories", "Telugu Devotional", "తెలుగు భక్తి", "పురాణ కథలు", "భక్తి కథలు",
+    ]
     tags, seen, size = [], set(), 0
     for tag in en_tags + deity_words + [series] + base_tags:
         key = tag.lower()
@@ -908,6 +924,7 @@ def build_metadata(gemini_client: genai.Client, ep: dict) -> dict:
         seen.add(key)
         tags.append(tag)
         size += len(tag) + 3
+
     return {"title": title, "description": description, "tags": tags}
 
 
