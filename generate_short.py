@@ -30,6 +30,11 @@ try:
 except ImportError:  # the pipeline still works without it, just with less accurate pictures
     deities = None
 
+try:
+    import instagram  # posts each Short to Instagram as a Reel (instagram.py)
+except ImportError:
+    instagram = None
+
 DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.readonly"]
 SHEETS_SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
@@ -925,7 +930,8 @@ def build_metadata(gemini_client: genai.Client, ep: dict) -> dict:
         tags.append(tag)
         size += len(tag) + 3
 
-    return {"title": title, "description": description, "tags": tags}
+    return {"title": title, "description": description, "tags": tags,
+            "en_title": en_title, "en_desc": en_desc, "hashtags": hashtags}
 
 
 def upload_to_youtube(video_path: Path, title: str, description: str,
@@ -1035,6 +1041,14 @@ def main() -> None:
             print(f"Title: {meta['title']}")
             print(f"Scheduled to go public at {publish_ist:%Y-%m-%d %H:%M} IST")
         video_id = upload_to_youtube(out_mp4, meta["title"], meta["description"], meta["tags"], publish_at)
+        if instagram is not None and instagram.configured():
+            try:
+                instagram.queue_reel(
+                    ep["ws"].spreadsheet, ep["episode_id"], out_mp4, instagram.build_caption(ep, meta),
+                    publish_ist or dt.datetime.now(IST),
+                )
+            except Exception as exc:
+                print(f"WARNING: Instagram step failed ({str(exc)[:200]}). The YouTube upload is not affected.")
 
     yt_url = f"https://youtube.com/shorts/{video_id}"
     ist_now = (publish_ist or dt.datetime.now(IST)).strftime("%Y-%m-%d %H:%M IST")

@@ -1,0 +1,39 @@
+name: Instagram Reels Publisher
+
+# Publishes the Reels that generate_short.py queued in the "Instagram Queue" tab, shortly after each go-live time.
+on:
+  schedule:
+    - cron: "41 0 * * *"    # 06:11 IST
+    - cron: "11 1 * * *"    # 06:41 IST
+    - cron: "11 7 * * *"    # 12:41 IST
+    - cron: "41 7 * * *"    # 13:11 IST
+    - cron: "41 13 * * *"   # 19:11 IST
+    - cron: "11 14 * * *"   # 19:41 IST
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  publish-reels:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies
+        run: pip install requests gspread google-auth
+
+      - name: Publish due Reels
+        env:
+          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          INSTAGRAM_ACCESS_TOKEN: ${{ secrets.INSTAGRAM_ACCESS_TOKEN }}
+          INSTAGRAM_USER_ID: ${{ secrets.INSTAGRAM_USER_ID }}
+        run: python instagram.py
