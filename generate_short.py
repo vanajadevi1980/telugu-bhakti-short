@@ -931,7 +931,7 @@ def build_metadata(gemini_client: genai.Client, ep: dict) -> dict:
         size += len(tag) + 3
 
     return {"title": title, "description": description, "tags": tags,
-            "en_title": en_title, "en_desc": en_desc, "hashtags": hashtags}
+            "en_title": deity_en or series, "en_desc": en_translation, "hashtags": hashtags}
 
 
 def upload_to_youtube(video_path: Path, title: str, description: str,
