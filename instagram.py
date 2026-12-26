@@ -94,23 +94,37 @@ def create_reel_container(video_path: Path, caption: str) -> str:
     """Create a Reel container and upload the file straight to Meta (resumable upload)."""
     r = requests.post(
         f"{GRAPH}/{_uid()}/media",
-        data={"media_type": "REELS", "upload_type": "resumable", "caption": caption,
-              "share_to_feed": "true", "access_token": _token()},
+        data={
+            "media_type": "REELS",
+            "upload_type": "resumable",
+            "caption": caption,
+            "share_to_feed": "true",
+            "access_token": _token(),
+        },
         timeout=60,
     )
     data = _check(r, "Creating the Instagram container")
     cid = data["id"]
     uri = data.get("uri") or f"{RUPLOAD}/{cid}"
-    size = Path(video_path).stat().st_size
-    with open(video_path, "rb") as f:
-        up = requests.post(
-            uri,
-            headers={"Authorization": f"OAuth {_token()}", "offset": "0", "file_size": str(size)},
-            data=f, timeout=900,
-        )
-    res = _check(up, "Uploading the video to Instagram")
+    data_bytes = Path(video_path).read_bytes()
+    up = requests.post(
+        uri,
+        headers={
+            "Authorization": f"OAuth {_token()}",
+            "Content-Type": "application/octet-stream",
+            "offset": "0",
+            "file_size": str(len(data_bytes)),
+        },
+        data=data_bytes,
+        timeout=900,
+    )
+    try:
+        res = _check(up, "Uploading the video to Instagram")
+    except RuntimeError as exc:
+        body = _scrub(up.text[:400]) if hasattr(up, "text") else ""
+        raise RuntimeError(f"{exc} (uri={uri}, body={body})") from exc
     if isinstance(res, dict) and res.get("success") is False:
-        raise RuntimeError(f"Uploading the video to Instagram failed: {res}")
+        raise RuntimeError(f"Uploading the video to Instagram failed: {res} (uri={uri})")
     return cid
 
 
