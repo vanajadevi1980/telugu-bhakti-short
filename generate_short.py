@@ -768,9 +768,9 @@ def build_video(image_paths: list[Path], voice_paths: list[Path], bgm_path: Opti
     if bgm_path is not None:
         filters.append(f"{voice_prep},asplit=2[voice1][voice2]")
         filters.append(
-            f"[{bgm_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=0.28[bgm]"
+            f"[{bgm_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume={bgm_volume:.3f}[bgm]"
         )
-        filters.append("[bgm][voice1]sidechaincompress=threshold=0.08:ratio=6:attack=20:release=250[ducked]")
+        filters.append("[bgm][voice1]sidechaincompress=threshold=0.04:ratio=8:attack=15:release=280[ducked]")
         filters.append(
             "[voice2][ducked]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
             "alimiter=limit=0.95[a]"
@@ -995,6 +995,24 @@ def save_for_review(image_paths, out_mp4, scenes) -> None:
     (dest / "scenes.json").write_text(json.dumps(scenes, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+
+def get_bgm_volume(sheets_service, spreadsheet_id: str, music_tag: str, default: float = 0.18) -> float:
+    """Read per-track BGM_Volume from 'Music Library Map'!B6:F25 and clamp safely."""
+    rows = (
+        sheets_service.spreadsheets()
+        .values()
+        .get(spreadsheetId=spreadsheet_id, range="'Music Library Map'!B6:F25")
+        .execute()
+        .get("values", [])
+    )
+    for row in rows:
+        if row and row[0].strip() == music_tag and len(row) >= 5 and str(row[4]).strip():
+            try:
+                return max(0.05, min(0.50, float(row[4])))
+            except ValueError:
+                pass
+    return default
+
 def main() -> None:
     gemini_client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
     sheet_id = os.environ["GOOGLE_SHEET_ID"]
@@ -1015,9 +1033,10 @@ def main() -> None:
 
         bgm_path: Optional[Path]
         try:
+            bgm_volume = get_bgm_volume(sheets_service, spreadsheet_id, ep["music_tag"])
             bgm_path = download_bgm(folder_id, ep["music_tag"], tmp_dir / "bgm")
         except Exception as exc:  # never let missing music stop the upload
-            print(f"WARNING: background music unavailable ({exc}); continuing with voice only.")
+            print(f"WARNING: background music unavailable ({exc}); continuing with voice only.", bgm_volume=bgm_volume)
             bgm_path = None
 
         build_video(
