@@ -703,7 +703,7 @@ def motion_expr(i: int, n: int) -> str:
 
 
 def build_video(image_paths: list[Path], voice_paths: list[Path], bgm_path: Optional[Path], out_mp4: Path,
-                pad: float = LINE_PAD, overlay: Optional[dict] = None) -> None:
+                pad: float = LINE_PAD, overlay: Optional[dict] = None, bgm_volume: float = 0.18) -> None:
     n = len(image_paths)
     line_durs = [probe_duration(v) + pad for v in voice_paths]
     line_durs[-1] += FINAL_TAIL
@@ -996,21 +996,16 @@ def save_for_review(image_paths, out_mp4, scenes) -> None:
 
 
 
-def get_bgm_volume(sheets_service, spreadsheet_id: str, music_tag: str, default: float = 0.18) -> float:
-    """Read per-track BGM_Volume from 'Music Library Map'!B6:F25 and clamp safely."""
-    rows = (
-        sheets_service.spreadsheets()
-        .values()
-        .get(spreadsheetId=spreadsheet_id, range="'Music Library Map'!B6:F25")
-        .execute()
-        .get("values", [])
-    )
-    for row in rows:
-        if row and row[0].strip() == music_tag and len(row) >= 5 and str(row[4]).strip():
-            try:
-                return max(0.05, min(0.50, float(row[4])))
-            except ValueError:
-                pass
+def get_bgm_volume(ws, music_tag: str, default: float = 0.18) -> float:
+    """Read per-track BGM_Volume from Music Library Map via gspread and clamp safely."""
+    try:
+        music_ws = ws.spreadsheet.worksheet("Music Library Map")
+        rows = music_ws.get("B6:F25")
+        for row in rows:
+            if row and str(row[0]).strip() == music_tag and len(row) >= 5 and str(row[4]).strip():
+                return max(0.05, min(0.50, float(str(row[4]).strip())))
+    except Exception:
+        pass
     return default
 
 def main() -> None:
@@ -1031,17 +1026,18 @@ def main() -> None:
         voice_paths, pad = fit_voices(scenes, ep["voice"], tmp_dir)
         image_paths = make_scene_images(scenes, ep["deity"], tmp_dir)
 
+        bgm_volume = get_bgm_volume(ep["ws"], ep["music_tag"])
         bgm_path: Optional[Path]
         try:
-            bgm_volume = get_bgm_volume(sheets_service, spreadsheet_id, ep["music_tag"])
             bgm_path = download_bgm(folder_id, ep["music_tag"], tmp_dir / "bgm")
         except Exception as exc:  # never let missing music stop the upload
-            print(f"WARNING: background music unavailable ({exc}); continuing with voice only.", bgm_volume=bgm_volume)
+            print(f"WARNING: background music unavailable ({exc}); continuing with voice only.")
             bgm_path = None
 
         build_video(
             image_paths, voice_paths, bgm_path, out_mp4, pad=pad,
             overlay={"series": ep["series_title"], "part": ep["part_num"], "dir": tmp_dir},
+            bgm_volume=bgm_volume,
         )
         save_for_review(image_paths, out_mp4, scenes)
 
