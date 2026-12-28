@@ -1,0 +1,42 @@
+{
+  "krishna_bansuri_calm.mp3": {
+    "tier": "light_bass",
+    "full_mean_db": -12.9,
+    "bass_excess_db": -2.9,
+    "highpass_hz": 120,
+    "voice_band_dip_db": -2.0,
+    "bgm_volume": 0.34
+  },
+  "narasimha_ambient.mp3": {
+    "tier": "light_bass",
+    "full_mean_db": -22.8,
+    "bass_excess_db": -8.9,
+    "highpass_hz": 120,
+    "voice_band_dip_db": -2.0,
+    "bgm_volume": 0.34
+  },
+  "shiva_damaru_ambient.mp3": {
+    "tier": "light_bass",
+    "full_mean_db": -9.3,
+    "bass_excess_db": -3.2,
+    "highpass_hz": 120,
+    "voice_band_dip_db": -2.0,
+    "bgm_volume": 0.34
+  },
+  "venkateswara_veena_calm.mp3": {
+    "tier": "light_bass",
+    "full_mean_db": -17.7,
+    "bass_excess_db": -2.5,
+    "highpass_hz": 120,
+    "voice_band_dip_db": -2.0,
+    "bgm_volume": 0.34
+  },
+  "vishnu_ocean_ambient.mp3": {
+    "tier": "light_bass",
+    "full_mean_db": -18.0,
+    "bass_excess_db": -6.4,
+    "highpass_hz": 120,
+    "voice_band_dip_db": -2.0,
+    "bgm_volume": 0.34
+  }
+}
