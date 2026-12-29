@@ -12,6 +12,8 @@ import datetime as dt
 import json
 import os
 import re
+import subprocess
+import tempfile
 import sys
 import time
 from pathlib import Path
@@ -90,8 +92,25 @@ def build_caption(ep: dict, meta: dict) -> str:
 
 
 # ----------------------------------------------------------------------------- Meta API
-def create_reel_container(video_path: Path, caption: str) -> str:
-    """Create a Reel container and upload the file straight to Meta (resumable upload)."""
+def _transcode_ig_fallback(src: Path, dst: Path) -> Path:
+    """Create a compact 720p Reels-safe MP4 fallback when rupload rejects the full-size file."""
+    subprocess.run([
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-i", str(src),
+        "-vf", "scale=720:1280:flags=lanczos,setsar=1",
+        "-c:v", "libx264", "-profile:v", "high", "-level", "4.0",
+        "-preset", "veryfast", "-crf", "25", "-maxrate", "1400k", "-bufsize", "2800k",
+        "-g", "60", "-keyint_min", "60", "-sc_threshold", "0",
+        "-pix_fmt", "yuv420p",
+        "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+        "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
+        "-movflags", "+faststart",
+        str(dst),
+    ], check=True)
+    return dst
+
+
+def _upload_once(video_path: Path, caption: str) -> str:
     r = requests.post(
         f"{GRAPH}/{_uid()}/media",
         data={
@@ -106,43 +125,72 @@ def create_reel_container(video_path: Path, caption: str) -> str:
     data = _check(r, "Creating the Instagram container")
     cid = data["id"]
     uri = data.get("uri") or f"{RUPLOAD}/{cid}"
-    data_bytes = Path(video_path).read_bytes()
-    up = requests.post(
-        uri,
-        headers={
-            "Authorization": f"OAuth {_token()}",
-            "Content-Type": "application/octet-stream",
-            "offset": "0",
-            "file_size": str(len(data_bytes)),
-        },
-        data=data_bytes,
-        timeout=900,
-    )
+    file_size = Path(video_path).stat().st_size
+    with open(video_path, "rb") as fh:
+        up = requests.post(
+            uri,
+            headers={
+                "Authorization": f"OAuth {_token()}",
+                "offset": "0",
+                "file_size": str(file_size),
+            },
+            data=fh,
+            timeout=900,
+        )
     try:
         res = _check(up, "Uploading the video to Instagram")
     except RuntimeError as exc:
         body = _scrub(up.text[:400]) if hasattr(up, "text") else ""
-        raise RuntimeError(f"{exc} (uri={uri}, body={body})") from exc
+        raise RuntimeError(f"{exc} (uri={uri}, size={file_size}, body={body})") from exc
     if isinstance(res, dict) and res.get("success") is False:
-        raise RuntimeError(f"Uploading the video to Instagram failed: {res} (uri={uri})")
+        raise RuntimeError(f"Uploading the video to Instagram failed: {res} (uri={uri}, size={file_size})")
     return cid
 
 
-def container_status(cid: str) -> str:
-    r = requests.get(f"{GRAPH}/{cid}", params={"fields": "status_code", "access_token": _token()}, timeout=60)
-    return str(_check(r, "Reading the container status").get("status_code", "UNKNOWN"))
+def create_reel_container(video_path: Path, caption: str) -> str:
+    """Create a Reel container and upload with fresh-container retries and a 720p fallback."""
+    last_exc: Optional[Exception] = None
+    with tempfile.TemporaryDirectory() as tmp:
+        fallback_mp4 = Path(tmp) / "ig_720p.mp4"
+        for attempt in (1, 2, 3):
+            target = video_path
+            if attempt == 3:
+                try:
+                    print("Instagram retry 3: transcoding compact 720p fallback MP4...")
+                    target = _transcode_ig_fallback(video_path, fallback_mp4)
+                except Exception as enc_exc:
+                    print(f"WARNING: 720p fallback transcode failed ({enc_exc}); retrying original file.")
+                    target = video_path
+            try:
+                return _upload_once(target, caption)
+            except Exception as exc:
+                last_exc = exc
+                print(f"WARNING: Instagram upload attempt {attempt}/3 failed: {_scrub(str(exc))[:300]}")
+                if attempt < 3:
+                    time.sleep(8 * attempt)
+    raise RuntimeError(f"Instagram upload failed after 3 attempts: {last_exc}")
+
+
+def container_status(cid: str) -> tuple[str, str]:
+    r = requests.get(
+        f"{GRAPH}/{cid}",
+        params={"fields": "status_code,status", "access_token": _token()},
+        timeout=60,
+    )
+    info = _check(r, "Reading the container status")
+    return str(info.get("status_code", "UNKNOWN")), str(info.get("status", ""))
 
 
 def wait_until_ready(cid: str, timeout: int = 480) -> None:
     deadline = time.time() + timeout
     while True:
-        state = container_status(cid)
+        state, detail = container_status(cid)
         if state == "FINISHED":
             return
         if state in ("ERROR", "EXPIRED"):
-            raise RuntimeError(f"Instagram could not process the video (status {state}).")
+            raise RuntimeError(f"Instagram could not process the video (status={state}, detail={detail}).")
         if time.time() > deadline:
-            raise RuntimeError(f"Instagram is still processing the video after {timeout}s (status {state}).")
+            raise RuntimeError(f"Instagram is still processing the video after {timeout}s (status={state}, detail={detail}).")
         time.sleep(10)
 
 
@@ -206,9 +254,9 @@ def publish_due(wb, now: Optional[dt.datetime] = None) -> int:
         created = _parse(created_s) or now
         too_old = now - created > dt.timedelta(hours=23)
         try:
-            state = container_status(cid)
+            state, detail = container_status(cid)
             if state != "FINISHED":
-                raise RuntimeError(f"the video is {state}")
+                raise RuntimeError(f"the video is {state} ({detail})")
             media_id = publish(cid)
             ws.update_cell(i, 4, "Published")
             ws.update_cell(i, 5, media_id)
